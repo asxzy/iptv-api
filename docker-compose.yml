@@ -2,9 +2,15 @@ services:
   iptv-api:
     build: .
     container_name: iptv-api
+    cpus: 1
     restart: unless-stopped
     tty: true
     stdin_open: true
+    # IPv4-only DNS (IPv6 DNS is not permitted on pve)
+    dns:
+      - 192.168.1.254
+      - 1.1.1.1
+      - 8.8.8.8
 
     ports:
       - "8888:8080"
