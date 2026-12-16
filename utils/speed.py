@@ -159,7 +159,9 @@ async def get_speed_with_download(url: str, headers: dict = None, session: Any =
                                     'size': total_size,
                                     'time': total_time,
                                 }
-    except:
+    except Exception:
+        # `except Exception` (not bare) so CancelledError, a BaseException on
+        # 3.8+, propagates to the caller instead of being swallowed.
         pass
     finally:
         if created_session:
@@ -172,6 +174,101 @@ async def get_speed_with_download(url: str, headers: dict = None, session: Any =
         'size': total_size,
         'time': total_time,
     }
+
+
+async def get_speed_with_download_detailed(url: str, headers: dict = None, session: Any = None,
+                                           timeout: int = speed_test_timeout,
+                                           semaphore=None):
+    """Detailed variant of :func:`get_speed_with_download` for the scanner.
+
+    Returns ``(metrics, info)`` where ``info`` has ``status`` and ``headers``.
+    Unlike the legacy helper, transport exceptions propagate to the caller so
+    they can be classified, and a non-200 response returns ``(None, info)``.
+    An internally created session is always closed; a caller-provided session is
+    never closed.
+    """
+    created_session = session is None
+    if created_session:
+        session = create_speed_test_session(1)
+    start_time = time()
+    delay = -1
+    total_size = 0
+    min_bytes = 64 * 1024
+    last_sample_time = start_time
+    last_sample_size = 0
+    speed_samples = deque(maxlen=stability_window)
+    info: dict[str, Any] = {"status": None, "headers": {}}
+    try:
+        async with _limit(semaphore):
+            async with session.get(url, headers=headers, timeout=timeout) as response:
+                info["status"] = response.status
+                info["headers"] = dict(response.headers)
+                if response.status != 200:
+                    return None, info
+                delay = int(round((time() - start_time) * 1000))
+                async for chunk in response.content.iter_any():
+                    if chunk:
+                        total_size += len(chunk)
+                        now = time()
+                        elapsed = now - start_time
+                        delta_t = now - last_sample_time
+                        delta_b = total_size - last_sample_size
+                        if delta_t > 0 and delta_b > 0:
+                            inst_speed = delta_b / delta_t / 1024.0 / 1024.0
+                            speed_samples.append(inst_speed)
+                            last_sample_time = now
+                            last_sample_size = total_size
+                        if (elapsed >= min_measure_time and total_size >= min_bytes
+                                and len(speed_samples) >= stability_window):
+                            mean = sum(speed_samples) / len(speed_samples)
+                            if mean > 0 and (max(speed_samples) - min(speed_samples)) / mean < stability_threshold:
+                                total_time = elapsed
+                                return {
+                                    'speed': total_size / total_time / 1024 / 1024,
+                                    'delay': delay,
+                                    'size': total_size,
+                                    'time': total_time,
+                                }, info
+    finally:
+        if created_session:
+            await session.close()
+    total_time = time() - start_time
+    speed_value = total_size / total_time / 1024 / 1024 if total_time > 0 else 0.0
+    return {
+        'speed': speed_value,
+        'delay': delay,
+        'size': total_size,
+        'time': total_time,
+    }, info
+
+
+async def get_url_content_detailed(url: str, headers: dict = None, session: Any = None,
+                                   timeout: int = speed_test_timeout, semaphore=None):
+    """Detailed variant of :func:`get_url_content` for the scanner.
+
+    Returns ``(content, info)``; ``content`` is None for a non-200 response and
+    ``info`` carries ``status`` and ``headers``.  Transport/read exceptions
+    propagate so the caller can classify them.
+    """
+    created_session = session is None
+    if created_session:
+        session = create_speed_test_session(1)
+    info: dict[str, Any] = {"status": None, "headers": {}}
+    try:
+        async with _limit(semaphore):
+            async with session.get(url, headers=headers, timeout=timeout) as response:
+                info["status"] = response.status
+                info["headers"] = dict(response.headers)
+                if response.status != 200:
+                    return None, info
+                payload = await response.content.read(playlist_max_bytes + 1)
+                if len(payload) > playlist_max_bytes:
+                    raise ValueError("Response too large")
+                content = payload.decode(response.charset or "utf-8", errors="replace")
+                return content, info
+    finally:
+        if created_session:
+            await session.close()
 
 
 async def get_headers(url: str, headers: dict = None, session: Any = None, timeout: int = 3,
@@ -189,7 +286,7 @@ async def get_headers(url: str, headers: dict = None, session: Any = None, timeo
         async with _limit(semaphore):
             async with session.head(url, headers=headers, timeout=timeout, allow_redirects=False) as response:
                 res_headers = dict(response.headers)
-    except:
+    except Exception:
         pass
     finally:
         if created_session:
@@ -218,7 +315,7 @@ async def get_url_content(url: str, headers: dict = None, session: Any = None,
                     content = payload.decode(response.charset or "utf-8", errors="replace")
                 else:
                     raise Exception("Invalid response")
-    except:
+    except Exception:
         pass
     finally:
         if created_session:
@@ -420,7 +517,7 @@ async def get_result(url: str, headers: dict = None, resolution: str = None,
                                     info['speed'] = parsed_speed
                     except Exception:
                         pass
-    except:
+    except Exception:
         pass
     finally:
         probe_speed_threshold = min(
