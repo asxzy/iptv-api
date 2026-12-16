@@ -54,27 +54,67 @@ class ResultAggregator:
         self._flush_event = asyncio.Event()
         self._pending_channels: Set[Tuple[str, str]] = set()
         self._finished_channels: Set[Tuple[str, str]] = set()
+        self._statistics_channels: Set[Tuple[str, str]] = set()
+        self._stale_count = 0
+
+    @property
+    def stale_count(self) -> int:
+        """Number of stale (bootstrapped last-known-good) items added."""
+        return self._stale_count
+
+    def mark_channel_complete(self, cate: str, name: str) -> None:
+        """Mark a channel finished early (e.g. URL limit reached before the
+        scan of its remaining candidates).
+
+        The channel is queued for the next flush and its statistics are
+        emitted exactly once, even if the caller marks it complete again or
+        already added a last item with ``is_channel_last=True``.
+        """
+        self._finished_channels.add((cate, name))
+        self._pending_channels.add((cate, name))
+        self._emit_channel_statistics(cate, name)
+
+    def _emit_channel_statistics(self, cate: str, name: str) -> None:
+        key = (cate, name)
+        if key in self._statistics_channels:
+            return
+        self._statistics_channels.add(key)
+        try:
+            generate_channel_statistic(
+                self.stat_logger, cate, name, self.test_results[cate][name]
+            )
+            if _aggregator_logger.isEnabledFor(logging.DEBUG):
+                _aggregator_logger.debug(
+                    "Channel done: %s / %s — %d results", cate, name,
+                    len(self.test_results[cate][name]),
+                )
+        except Exception:
+            pass
 
     def add_item(self, cate: str, name: str, item: dict, is_channel_last: bool = False, is_last: bool = False,
-                 is_valid: bool = True):
+                 is_valid: bool = True, stale: bool = False):
         """
         Add a test result item for a specific category and name.
+
+        ``stale=True`` marks a last-known-good result carried over from a
+        previous run: it is still serialized/ranked into the output, but is
+        never treated as a newly validated result for flush counters.
         """
+        if stale:
+            try:
+                item = dict(item)
+                item["stale"] = True
+            except Exception:
+                pass
+            self._stale_count += 1
+            is_valid = False
         self.test_results[cate][name].append(item)
         self.is_last = is_last
         self._pending_channels.add((cate, name))
 
         if is_channel_last:
-            try:
-                self._finished_channels.add((cate, name))
-                generate_channel_statistic(self.stat_logger, cate, name, self.test_results[cate][name])
-                if _aggregator_logger.isEnabledFor(logging.DEBUG):
-                    _aggregator_logger.debug(
-                        "Channel done: %s / %s — %d results", cate, name,
-                        len(self.test_results[cate][name]),
-                    )
-            except Exception:
-                pass
+            self._finished_channels.add((cate, name))
+            self._emit_channel_statistics(cate, name)
 
         if is_valid and self.realtime_write:
             self._dirty = True
@@ -195,6 +235,30 @@ class ResultAggregator:
             for name, vals in names.items():
                 if name in self.base_data.get(cate, {}) and vals:
                     merged[cate][name] = list(vals)
+
+        # Last-known-good (stale) items must still serialize into the output
+        # even if fresh ranking/filtering thresholds would now reject them.
+        for cate, names in test_copy.items():
+            base_names = self.base_data.get(cate)
+            if not base_names:
+                continue
+            for name, items in names.items():
+                if name not in base_names:
+                    continue
+                channel_items = merged.get(cate, {}).get(name)
+                if channel_items is None:
+                    continue
+                seen_urls = {
+                    it.get("url") for it in channel_items
+                    if isinstance(it, dict) and it.get("url")
+                }
+                for item in items:
+                    if not isinstance(item, dict) or not item.get("stale"):
+                        continue
+                    url = item.get("url")
+                    if url and url not in seen_urls:
+                        channel_items.append(item)
+                        seen_urls.add(url)
 
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(
