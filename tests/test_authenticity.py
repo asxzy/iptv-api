@@ -233,6 +233,94 @@ def test_keep_ratio_declines_static_content():
     assert _parse_mpdecimate_keep_ratio(static) is None
 
 
+def test_keep_ratio_declines_frozen_stretch():
+    """
+    A genuine channel whose sampled window is dominated by one unbroken freeze (a
+    still opening shot, a paused feed) must not read as an fps fake.
+
+    This is the case the static guard alone misses: the picture is *changing*
+    slightly, so mpdecimate does not report zero changed blocks, yet if enough of
+    the sample is one contiguous block there is no duplication evidence at all.
+    Before this guard such a feed scored 0.26 and was penalised, while the same
+    feed read clean in a window that happened to catch motion -- a coin flip on
+    which second got sampled.
+    """
+    from utils.ffmpeg.deep_probe import _parse_mpdecimate_keep_ratio
+    # Non-zero change counters, so this is NOT flagged static; the shape measured
+    # on a live 25-frame window dominated by a still: 1 keep, then a run of 24
+    # drops. Excluding the freeze leaves one frame -- no evidence, so decline.
+    keep = (
+        "[Parsed_mpdecimate_0 @ 0x1] lo:7<1188 lo:4<290 lo:5<290 "
+        "keep pts:0 pts_time:0 drop_count:-1 keep_count:0\n"
+    )
+    freeze = (
+        "[Parsed_mpdecimate_0 @ 0x1] lo:7<1188 lo:4<290 lo:5<290 "
+        "drop pts:256 pts_time:0.02 drop_count:1 keep_count:-1\n"
+    ) * 24
+    assert _parse_mpdecimate_keep_ratio(keep + freeze) is None
+
+
+def test_keep_ratio_excludes_a_short_freeze_instead_of_penalising():
+    """
+    A freeze that leaves enough sample behind must be subtracted, not charged as
+    duplication. A genuine channel with a 9-frame still burst scores 1.00, where
+    counting the burst as drops would have scored it 0.64 and flagged it.
+    """
+    from utils.ffmpeg.deep_probe import _parse_mpdecimate_keep_ratio
+    keep = (
+        "[Parsed_mpdecimate_0 @ 0x1] lo:40<1188 lo:12<290 lo:9<290 "
+        "keep pts:0 pts_time:0 drop_count:-1 keep_count:0\n"
+    )
+    freeze = (
+        "[Parsed_mpdecimate_0 @ 0x1] lo:7<1188 lo:4<290 lo:5<290 "
+        "drop pts:256 pts_time:0.02 drop_count:1 keep_count:-1\n"
+    ) * 9
+    # 16 keeps + one 9-frame freeze: the freeze is excluded, so every judged
+    # frame was a keep.
+    assert _parse_mpdecimate_keep_ratio(keep * 16 + freeze) == 1.0
+
+
+def test_keep_ratio_scores_interleaved_duplication():
+    """
+    Real frame duplication drops frames ISOLATED among keeps: a duplicated 25->50
+    fps feed reports runs of exactly 1. The freeze handling must not swallow those,
+    or the fps anti-fake would decline every genuine fake.
+    """
+    from utils.ffmpeg.deep_probe import _parse_mpdecimate_keep_ratio
+    keep = (
+        "[Parsed_mpdecimate_0 @ 0x1] lo:40<1188 lo:12<290 lo:9<290 "
+        "keep pts:0 pts_time:0 drop_count:-1 keep_count:0\n"
+    )
+    drop = (
+        "[Parsed_mpdecimate_0 @ 0x1] lo:7<1188 lo:4<290 lo:5<290 "
+        "drop pts:256 pts_time:0.02 drop_count:1 keep_count:-1\n"
+    )
+    ratio = _parse_mpdecimate_keep_ratio((keep + drop) * 12)
+    assert ratio is not None
+    assert abs(ratio - 0.5) < 1e-9, f"expected 0.5, got {ratio}"
+
+
+def test_keep_ratio_does_not_exclude_periodic_duplication():
+    """
+    A 4x fake leaves drops in runs of 3, which look like freezes individually. The
+    difference is that duplication recurs: when long runs repeat through the
+    sample they are systematic and must be counted, or the fake scores clean.
+    """
+    from utils.ffmpeg.deep_probe import _parse_mpdecimate_keep_ratio
+    keep = (
+        "[Parsed_mpdecimate_0 @ 0x1] lo:40<1188 lo:12<290 lo:9<290 "
+        "keep pts:0 pts_time:0 drop_count:-1 keep_count:0\n"
+    )
+    drop = (
+        "[Parsed_mpdecimate_0 @ 0x1] lo:7<1188 lo:4<290 lo:5<290 "
+        "drop pts:256 pts_time:0.02 drop_count:1 keep_count:-1\n"
+    )
+    # keep, drop x3, repeated -- 4 runs of 3, 4 keeps.
+    ratio = _parse_mpdecimate_keep_ratio((keep + drop * 3) * 4)
+    assert ratio is not None
+    assert abs(ratio - 0.25) < 1e-9, f"expected 0.25, got {ratio}"
+
+
 def test_is_static_content_detection():
     from utils.ffmpeg.deep_probe import _is_static_content
     static = (

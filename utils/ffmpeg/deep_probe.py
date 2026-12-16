@@ -53,25 +53,77 @@ _MPDECIMATE_LO_BLOCK = re.compile(r"lo:(\d+)<\d+")
 # duplication and would otherwise flag an honest channel as an fps fake.
 STATIC_FRAME_RATIO = 0.8
 
+# A run of drops this long *may* be a freeze rather than duplication.
+#
+# mpdecimate drops a frame when too few blocks changed, which has two causes that
+# look identical in the aggregate keep-ratio but differ completely in structure:
+#
+#   duplication -> frame N+1 is an exact copy of N, so the drops repeat
+#                  periodically. Duplicating a feed k times leaves runs of exactly
+#                  (k-1): 1 for 2x, 2 for 3x, 3 for 4x -- measured on synthetic
+#                  pulldown fixtures.
+#   freeze      -> nothing changes for a stretch (a slate, a paused feed, or a
+#                  genuine channel's still opening shot), so the drops arrive as
+#                  one CONTIGUOUS block: measured 9-75 frames.
+#
+# So a run of 3+ cannot be explained by duplication up to 4x and is a freeze
+# candidate. Frames in such a run are excluded from the ratio instead of being
+# counted as duplication, because a frozen stretch would have been dropped whether
+# or not the stream is faking its frame rate -- it carries no evidence either way.
+FREEZE_MIN_RUN = 3
+
+# Duplication is periodic, so long runs recur throughout the sample; a freeze is a
+# one-off interruption. Measured: a 4x fake yields 6 runs of 3, while a genuine
+# feed with still bursts yields 1-3 runs of 4. More long runs than this are read
+# as systematic duplication and are NOT excluded.
+FREEZE_MAX_RUNS = 3
+
+# Frames that must remain after excluding freezes before the ratio means anything.
+# Below this the sample is dominated by the freeze and there is no evidence.
+FREEZE_MIN_REMAINDER = 4
+
 
 def _count_mpdecimate_decisions(stderr: str):
-    """(keep, drop, static) counts from mpdecimate debug output."""
+    """mpdecimate decision stats from ffmpeg debug output.
+
+    Returns a dict: `keep`, `drop`, `total`, `static` (frames where no sampled
+    sub-block changed), `longest_run` (longest unbroken sequence of drops) and
+    `long_runs` (lengths of the runs that are freeze candidates).
+    """
     text = stderr or ""
     keep = 0
     drop = 0
     static = 0
+    run = 0
+    longest_run = 0
+    long_runs = []
     for line in text.splitlines():
         m = _MPDECIMATE_DECISION.search(line)
         if not m:
             continue
         if m.group(1) == "keep":
             keep += 1
+            if run >= FREEZE_MIN_RUN:
+                long_runs.append(run)
+            run = 0
         else:
             drop += 1
+            run += 1
+            if run > longest_run:
+                longest_run = run
         changed = [int(v) for v in _MPDECIMATE_LO_BLOCK.findall(line)]
         if changed and all(v == 0 for v in changed):
             static += 1
-    return keep, drop, static
+    if run >= FREEZE_MIN_RUN:
+        long_runs.append(run)
+    return {
+        "keep": keep,
+        "drop": drop,
+        "total": keep + drop,
+        "static": static,
+        "longest_run": longest_run,
+        "long_runs": long_runs,
+    }
 
 
 def _parse_mpdecimate_keep_ratio(stderr: str):
@@ -83,18 +135,31 @@ def _parse_mpdecimate_keep_ratio(stderr: str):
         [Parsed_mpdecimate_0 @ ..] lo:6<1188 lo:0<290 lo:3<290 drop pts:256 ...
 
     so the decision word is NOT directly after the bracket and must be matched
-    anywhere in the line. Returns None when no decisions were emitted, or when
-    the content is too static for the ratio to be meaningful (see
-    STATIC_FRAME_RATIO); callers treat None as "no evidence" and leave the
-    authenticity factor at 1.0 rather than penalising an honest channel.
+    anywhere in the line.
+
+    Returns None when no decisions were emitted, or when the drops are explained
+    by something other than duplication -- static content (see
+    STATIC_FRAME_RATIO) or a freeze (see FREEZE_MIN_RUN). Callers treat None as
+    "no evidence" and leave the authenticity factor at 1.0 rather than penalising
+    an honest channel.
     """
-    keep, drop, static = _count_mpdecimate_decisions(stderr)
-    total = keep + drop
+    stats = _count_mpdecimate_decisions(stderr)
+    total = stats["total"]
     if total == 0:
         return None
-    if static / total > STATIC_FRAME_RATIO:
+    if stats["static"] / total > STATIC_FRAME_RATIO:
         return None
-    return keep / total
+    long_runs = stats["long_runs"]
+    # A frozen stretch is dropped either way, so it says nothing about whether the
+    # stream is duplicating frames. Exclude it and judge what is left; only treat
+    # the long runs as a freeze when they are a one-off (duplication recurs).
+    frozen = sum(long_runs) if len(long_runs) <= FREEZE_MAX_RUNS else 0
+    judged = total - frozen
+    # Only a sample that lost most of itself to a freeze is unjudgeable; a short
+    # sample with nothing excluded still carries evidence.
+    if frozen and judged < FREEZE_MIN_REMAINDER:
+        return None
+    return stats["keep"] / judged
 
 
 def _is_static_content(stderr: str) -> bool:
@@ -108,11 +173,11 @@ def _is_static_content(stderr: str) -> bool:
         which otherwise reads as "upscaled".
     A static card / slate / paused feed is neither an fps fake nor an upscale.
     """
-    keep, drop, static = _count_mpdecimate_decisions(stderr)
-    total = keep + drop
+    stats = _count_mpdecimate_decisions(stderr)
+    total = stats["total"]
     if total == 0:
         return False
-    return static / total > STATIC_FRAME_RATIO
+    return stats["static"] / total > STATIC_FRAME_RATIO
 
 
 # Frames sampled by the combined probe. Bounded by frame count, not seconds, so
