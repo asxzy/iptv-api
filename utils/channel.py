@@ -53,7 +53,7 @@ from utils.types import ChannelData, OriginType, CategoryChannelData, WhitelistM
 from utils.whitelist import is_url_whitelisted, get_whitelist_url, get_whitelist_total_count
 from utils.scoring import compute_score
 from utils.authenticity import fps_authenticity, resolution_authenticity, lower_resolution_tier
-from utils.ffmpeg.deep_probe import measure_keep_ratio, measure_upscale_ssim
+from utils.ffmpeg.deep_probe import measure_signals
 
 channel_alias = Alias()
 ip_checker = IPChecker()
@@ -756,38 +756,141 @@ def is_valid_speed_result(info) -> bool:
         return False
 
 
-async def _deep_probe_one(item, weights, auth_cfg, sem, logger=None):
-    """Run deep-probe detectors on one result dict and attach authenticity fields."""
-    async with sem:
-        url = item.get("url")
-        if not url:
-            return
-        headers = (config.open_headers and item.get("headers")) or None
-        sample = config.deep_probe_sample_seconds
-        timeout = config.deep_probe_timeout
-        declared_res = item.get("resolution")
-        declared_fps = item.get("fps")
+# Deep-probe results for this run, keyed by
+# (url, declared_resolution, lower_resolution, headers).
+#
+# deep_probe_pass() runs at the end of every per-source test_speed(), and
+# main.py fans subscribe sources out with source_sem = Semaphore(5), so the same
+# finalist URL is normally deep-probed once per source that carries it -- up to
+# 5x the same decode work, writing identical values over identical dicts.
+#
+# A plain "already probed?" cache checked at entry does NOT fix this: the
+# sources run concurrently, so all five look before any of them writes, miss,
+# and then all spawn. The registry below tracks the in-flight task as well, so
+# concurrent callers for one URL await the same spawn (single-flight) instead of
+# racing to start their own.
+_deep_probe_cache = {}      # key -> signals, filled once a probe finishes
+_deep_probe_inflight = {}   # key -> asyncio.Task still running
+_deep_probe_generation = 0  # bumped by reset; stale leaders must not write back
 
-        keep_ratio = await measure_keep_ratio(url, headers, sample, timeout)
-        if keep_ratio is not None and declared_fps:
-            item["effective_fps"] = float(declared_fps) * keep_ratio
-            item["a_fps"] = fps_authenticity(declared_fps, keep_ratio)
 
-        lower = lower_resolution_tier(declared_res)
-        if lower is not None:
-            ssim = await measure_upscale_ssim(url, declared_res, lower, headers, sample, timeout)
-            if ssim is not None:
-                item["a_res"] = resolution_authenticity(
-                    declared_res, ssim, auth_cfg["ssim_low"], auth_cfg["ssim_high"]
-                )
-                item["effective_resolution"] = lower if item["a_res"] < 1.0 else declared_res
+def reset_deep_probe_cache():
+    """Drop memoised deep-probe results. Call once per update run."""
+    global _deep_probe_generation
+    _deep_probe_generation += 1
+    _deep_probe_cache.clear()
+    for task in list(_deep_probe_inflight.values()):
+        if not task.done():
+            task.cancel()
+    _deep_probe_inflight.clear()
 
-        if logger and ("a_res" in item or "a_fps" in item):
-            logger.info(
-                "Deep-probe: %s | res %s -> a_res=%.2f | fps %s -> a_fps=%.2f",
-                url, declared_res, item.get("a_res", 1.0),
-                declared_fps, item.get("a_fps", 1.0),
+
+async def _probe_signals_cached(key, url, declared_res, lower, headers, frames, timeout, sem):
+    """
+    measure_signals() memoised per run and shared by concurrent callers.
+
+    The semaphore is taken only by the caller that actually spawns, so followers
+    waiting on an in-flight probe do not occupy probe slots.
+    """
+    cached = _deep_probe_cache.get(key)
+    if cached is not None:
+        return cached
+
+    generation = _deep_probe_generation
+    task = _deep_probe_inflight.get(key)
+    if task is None:
+        task = asyncio.ensure_future(
+            _probe_signals_leader(
+                key, url, declared_res, lower, headers, frames, timeout, sem, generation
             )
+        )
+        _deep_probe_inflight[key] = task
+        # Only evict our own entry. A reset() (or a superseded key) can let a new
+        # leader register under the same key before this callback fires; popping
+        # unconditionally would evict that new task, silently breaking
+        # single-flight and letting a third caller spawn a duplicate probe.
+        task.add_done_callback(
+            lambda t, k=key: _deep_probe_inflight.pop(k, None)
+            if _deep_probe_inflight.get(k) is t else None
+        )
+
+    # shield: a follower being cancelled must not cancel the shared spawn.
+    return await asyncio.shield(task)
+
+
+async def _probe_signals_leader(key, url, declared_res, lower, headers, frames, timeout, sem,
+                                generation):
+    async with sem:
+        signals = await measure_signals(
+            url,
+            declared_resolution=declared_res,
+            lower_resolution=lower,
+            headers=headers,
+            frames=frames,
+            timeout=timeout,
+        )
+    # Only publish if no reset happened mid-probe; otherwise this result belongs
+    # to a finished run and must not be served to the next one.
+    if generation == _deep_probe_generation:
+        _deep_probe_cache[key] = signals
+    return signals
+
+
+async def _deep_probe_one(item, weights, auth_cfg, sem, logger=None):
+    """Run deep-probe detectors on one result dict and attach authenticity fields.
+
+    Both detectors are served by a single ffmpeg spawn (see
+    utils/ffmpeg/deep_probe.measure_signals) rather than one process per
+    detector: decode dominates probing cost, so halving the process count
+    halves the work for identical signals. Results are additionally memoised
+    and single-flighted per URL, because the per-source pipelines otherwise
+    re-probe the same finalists concurrently.
+    """
+    url = item.get("url")
+    if not url:
+        return
+
+    # Both factors already attached (same dict re-probed by a later source).
+    if "a_res" in item and "a_fps" in item:
+        return
+
+    headers = (config.open_headers and item.get("headers")) or None
+    frames = config.deep_probe_sample_frames
+    timeout = config.deep_probe_timeout
+    declared_res = item.get("resolution")
+    declared_fps = item.get("fps")
+    lower = lower_resolution_tier(declared_res)
+
+    # The filtergraph depends on the declared/lower resolution pair, so those
+    # are part of the key: two sources can list one URL under different
+    # declared resolutions and legitimately need different comparisons. Headers
+    # are included too -- the same URL with different headers can serve
+    # different content.
+    header_key = tuple(sorted(headers.items())) if headers else ()
+    key = (url, declared_res, lower, header_key)
+
+    signals = await _probe_signals_cached(
+        key, url, declared_res, lower, headers, frames, timeout, sem
+    )
+
+    keep_ratio = signals.get("keep_ratio")
+    if keep_ratio is not None and declared_fps:
+        item["effective_fps"] = float(declared_fps) * keep_ratio
+        item["a_fps"] = fps_authenticity(declared_fps, keep_ratio)
+
+    ssim = signals.get("ssim")
+    if ssim is not None and lower is not None:
+        item["a_res"] = resolution_authenticity(
+            declared_res, ssim, auth_cfg["ssim_low"], auth_cfg["ssim_high"]
+        )
+        item["effective_resolution"] = lower if item["a_res"] < 1.0 else declared_res
+
+    if logger and ("a_res" in item or "a_fps" in item):
+        logger.info(
+            "Deep-probe: %s | res %s -> a_res=%.2f | fps %s -> a_fps=%.2f",
+            url, declared_res, item.get("a_res", 1.0),
+            declared_fps, item.get("a_fps", 1.0),
+        )
 
 
 async def deep_probe_pass(grouped_results, logger=None):

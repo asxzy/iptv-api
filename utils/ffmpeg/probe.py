@@ -2,7 +2,21 @@ import asyncio
 import json
 import subprocess
 
-from .limits import INPUT_BOUND_ARGS, get_ffmpeg_semaphore
+from .limits import INPUT_BOUND_ARGS, THREAD_ARGS, get_ffmpeg_semaphore
+
+
+def _is_http_url(url: str) -> bool:
+    """True when `url` is served over HTTP(S).
+
+    `-headers` is an **http protocol** option, so it is only sent to http(s)
+    inputs. Note ffprobe happens to *tolerate* the option on other transports
+    (measured: exit 0 on rtmp), unlike ffmpeg, which exits 8 with "Option headers
+    not found" before opening the input. So this guard is hardening for
+    consistency with utils/ffmpeg/ffmpeg.py rather than a live bug fix -- but it
+    means the two probes build their argument lists the same way, and it does not
+    depend on ffprobe quietly accepting an option it does not declare.
+    """
+    return (url or "").lower().startswith(("http://", "https://"))
 
 
 def _parse_probe_data(data: dict) -> dict | None:
@@ -81,12 +95,13 @@ async def probe_url(url: str, headers: dict = None, timeout: int = 10) -> dict |
         args = [
             'ffprobe',
             '-v', 'error',
+            *THREAD_ARGS,
             *INPUT_BOUND_ARGS,
             '-show_format',
             '-show_streams',
             '-print_format', 'json',
         ]
-        if header_str:
+        if header_str and _is_http_url(url):
             args += ['-headers', header_str]
         args += [url]
 
@@ -156,12 +171,13 @@ def probe_url_sync(url: str, headers: dict = None, timeout: int = 10) -> dict | 
     args = [
         'ffprobe',
         '-v', 'error',
+        *THREAD_ARGS,
         *INPUT_BOUND_ARGS,
         '-show_format',
         '-show_streams',
         '-print_format', 'json',
     ]
-    if header_str:
+    if header_str and _is_http_url(url):
         args += ['-headers', header_str]
     args += [url]
 
@@ -207,12 +223,13 @@ async def get_resolution_ffprobe(url: str, headers: dict = None, timeout: int = 
         args = [
             'ffprobe',
             '-v', 'error',
+            *THREAD_ARGS,
             *INPUT_BOUND_ARGS,
             '-select_streams', 'v:0',
             '-show_entries', 'stream=width,height',
             '-print_format', 'json',
         ]
-        if header_str:
+        if header_str and _is_http_url(url):
             args += ['-headers', header_str]
         args += [url]
 

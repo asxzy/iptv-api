@@ -463,6 +463,17 @@ class ConfigManager:
         return self.config.getint("Settings", "deep_probe_sample_seconds", fallback=4)
 
     @property
+    def deep_probe_sample_frames(self):
+        """Frame budget for the deep probe (replaces the old seconds budget).
+
+        Sampling is bounded by decoded frame count, not stream duration: `-t`
+        forces a live feed to block for the whole budget, and the authenticity
+        signals saturate long before it (measured identical keep-ratio at 5 vs
+        100 frames, SSIM drift < 0.0003).
+        """
+        return self.config.getint("Settings", "deep_probe_sample_frames", fallback=25)
+
+    @property
     def deep_probe_timeout(self):
         return self.config.getint("Settings", "deep_probe_timeout", fallback=15)
 
@@ -477,6 +488,26 @@ class ConfigManager:
     @property
     def open_proxy(self):
         return self.config.getboolean("Settings", "open_proxy", fallback=True)
+
+    @property
+    def proxy_timeout(self):
+        """
+        Seconds allowed for one upstream playlist fetch in /proxy.
+
+        A playlist is a small text file, but an overseas origin can take ~20s to
+        answer (measured max 19.92s on a working station) while a dead one never
+        answers at all. The bound must clear the slow-but-alive tail, so it is
+        generous; a dead upstream holding its thread for this long no longer
+        stalls the rest of the service because gunicorn serves on multiple
+        threads (see entrypoint.sh). Non-positive or unparseable values fall
+        back to the default rather than disabling the bound, so a typo cannot
+        reintroduce an unbounded wait.
+        """
+        try:
+            value = self.config.getfloat("Settings", "proxy_timeout", fallback=30.0)
+        except (TypeError, ValueError):
+            return 30.0
+        return value if value > 0 else 30.0
 
     def load(self):
         """

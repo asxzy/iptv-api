@@ -190,6 +190,52 @@ def test_proxy_disabled_returns_404(client):
     assert "error" in data
 
 
+def test_proxy_bounds_upstream_fetch_timeout(client):
+    """
+    The upstream fetch must pass the configured short timeout instead of falling
+    back to get_redirect_chain_content's 30s default. A dead upstream otherwise
+    holds the request thread for the full 30s, outlasting the players (they hang
+    up, nginx logs 499) and stalling other requests while it waits.
+    """
+    from utils.config import ConfigManager
+    seen = {}
+
+    def fake_fetch(url, timeout=None, **kwargs):
+        seen["url"] = url
+        seen["timeout"] = timeout
+        return [_BASE_URL], _MEDIA_CLEAN
+
+    with mock.patch.object(ConfigManager, "proxy_timeout",
+                           new_callable=mock.PropertyMock, return_value=7.0):
+        with mock.patch("service.app.get_redirect_chain_content", side_effect=fake_fetch):
+            resp = client.get("/proxy?url=http%3A%2F%2Fupstream.example.com%2Flive%2Fstream.m3u8")
+
+    assert resp.status_code == 200
+    assert seen["timeout"] == 7.0, f"expected the configured 7s bound, got {seen['timeout']!r}"
+
+
+def test_proxy_timeout_property_guards_bad_values():
+    """
+    proxy_timeout must always return a usable positive bound. A typo in config
+    (0, negative, non-numeric) must not turn into "no timeout" or a zero-second
+    immediate failure -- fall back to the default instead.
+    """
+    import utils.config as config_mod
+
+    def with_value(raw, fallback=30.0):
+        cfg = config_mod.ConfigManager.__new__(config_mod.ConfigManager)
+        cfg.config = config_mod.configparser.ConfigParser()
+        cfg.config.add_section("Settings")
+        cfg.config.set("Settings", "proxy_timeout", raw)
+        return cfg.proxy_timeout
+
+    assert with_value("5") == 5.0
+    assert with_value("0") == 30.0, "zero must not mean 'no timeout'"
+    assert with_value("-3") == 30.0
+    assert with_value("abc") == 30.0
+    assert with_value("") == 30.0
+
+
 # ---------------------------------------------------------------------------
 # Test: /proxy uses chain[-1] as base_url for relative URI resolution
 # ---------------------------------------------------------------------------

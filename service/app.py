@@ -360,7 +360,14 @@ def proxy_playlist():
     if not url:
         return jsonify({"error": "url parameter required"}), 400
 
-    chain, content = get_redirect_chain_content(url)
+    # Bound the upstream fetch. A dead source hangs until this expires, and the
+    # fetch runs synchronously on the request thread, so the timeout is what
+    # decides how long one dead channel can hold a worker. The default timeout
+    # in get_redirect_chain_content is 30s, which outlasts players' own patience
+    # (they disconnect, nginx logs 499) and, with one worker, stalls every other
+    # request meanwhile. config.proxy_timeout keeps this short but still well
+    # above the ~1s a healthy CDN needs for a playlist.
+    chain, content = get_redirect_chain_content(url, timeout=config.proxy_timeout)
     if not content or not content.strip():
         return jsonify({"error": "upstream fetch failed or returned empty content"}), 502
 

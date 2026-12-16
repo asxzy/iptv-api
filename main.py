@@ -26,7 +26,14 @@ from updates.subscribe.request import (
     process_subscribe_source,
 )
 from utils.aggregator import ResultAggregator
-from utils.channel import get_channel_items, append_total_data, test_speed, retain_origin, format_channel_name
+from utils.channel import (
+    get_channel_items,
+    append_total_data,
+    test_speed,
+    retain_origin,
+    format_channel_name,
+    reset_deep_probe_cache,
+)
 from utils.processing_status import status
 from utils.requests.tools import get_redirect_chain_content
 from utils.config import config
@@ -462,6 +469,10 @@ class UpdateSource:
             main_start_time = time()
 
             self._prepare_channel_data()
+
+            # Deep-probe memoisation is per update run; a stale entry from a
+            # previous run would describe a stream that may since have changed.
+            reset_deep_probe_cache()
 
             if not self.channel_names:
                 logger.warning(t("msg.no_channel_names").format(file=config.source_file))
