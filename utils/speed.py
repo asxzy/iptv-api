@@ -1,4 +1,5 @@
 import asyncio
+import math
 import os
 import http.cookies
 import re
@@ -381,15 +382,31 @@ async def get_result(url: str, headers: dict = None, resolution: str = None,
                                 seg_duration += seg_dur
                     if seg_bytes > 0 and seg_duration > 0:
                         info['bitrate'] = seg_bytes * 8 / seg_duration
-                # ffmpeg fallback when the segment download reported no speed
+                # ffmpeg fallback when the segment download reported no speed.
+                #
+                # ffmpeg_url stream-copies (`-c copy`), so its summary sizes the
+                # real compressed payload rather than synthesised raw frames, and
+                # the derived figure is usable again. Without this a source whose
+                # segments could not be downloaded kept speed=0 and was dropped by
+                # is_valid_speed_result, which rejects a falsy speed outright even
+                # when open_filter_speed is off.
+                #
+                # Note this is payload / *stream presentation time* (ffmpeg's
+                # `time=`), i.e. the stream's average bitrate -- not wall-clock
+                # transfer throughput as used above. For a live source the two
+                # converge in practice, and the filter only needs "real and alive,
+                # roughly this size", so it is adopted as-is.
+                #
+                # Only a finite positive figure is adopted. If the probe produced no
+                # muxing summary (dead input, or a transport that cannot be
+                # stream-copied) then parsed['speed'] is None and `info['speed']`
+                # keeps the 0 it already had -- no behaviour change.
                 if round(info.get('speed') or 0, 2) == 0 and info.get('delay') != -1:
                     try:
                         ff_out = await ffmpeg_url(url, headers, timeout)
                         if ff_out:
                             parsed = get_video_info(ff_out)
                             if parsed:
-                                if parsed.get('speed'):
-                                    info['speed'] = parsed['speed']
                                 if parsed.get('resolution'):
                                     info['resolution'] = parsed['resolution']
                                 if parsed.get('fps'):
@@ -398,6 +415,9 @@ async def get_result(url: str, headers: dict = None, resolution: str = None,
                                     info['video_codec'] = parsed['video_codec']
                                 if parsed.get('audio_codec'):
                                     info['audio_codec'] = parsed['audio_codec']
+                                parsed_speed = parsed.get('speed')
+                                if parsed_speed and math.isfinite(parsed_speed):
+                                    info['speed'] = parsed_speed
                     except Exception:
                         pass
     except:
@@ -466,6 +486,13 @@ def get_video_info(video_info):
       - video_codec: str or None
       - audio_codec: str or None
       - speed: float or None
+
+    `speed` is only meaningful when ffmpeg *stream-copied* real input (`-c copy`),
+    because then the muxing summary sizes the genuine compressed payload. Note it
+    is payload / stream presentation time, i.e. average bitrate, not wall-clock
+    transfer throughput -- see speed.get_result and speed.get_speed.
+    A decode-only probe (`-f null -` without `-c copy`) sizes synthesised raw
+    frames instead, so its figure is meaningless; callers must not adopt it.
     """
     resolution = None
     fps = None
@@ -485,13 +512,18 @@ def get_video_info(video_info):
                 fps = float(m_fps.group(1))
             except Exception:
                 fps = None
-        m_vc = re.search(r"Video:\s*([^,\n\r(]+)", video_info, re.IGNORECASE)
+        m_vc = re.search(r"Video:\s*([^,\n\r(]+)", video_info)
         if m_vc:
             vc = m_vc.group(1).strip()
             vc = vc.split(',')[0].split()[0]
             if vc:
                 video_codec = vc
-        m_ac = re.search(r"Audio:\s*([^,\n\r(]+)", video_info, re.IGNORECASE)
+        # Case-sensitive on purpose: ffmpeg's per-stream lines say "Video:"/"Audio:"
+        # (capitalised, with a space), while the trailing muxing summary says
+        # "video:41KiB audio:0KiB ...". Matching case-insensitively made the
+        # summary's byte count parse as a codec name -- audio_codec came back as
+        # the string "0KiB" for any stream whose summary mentioned audio.
+        m_ac = re.search(r"Audio:\s*([^,\n\r(]+)", video_info)
         if m_ac:
             ac = m_ac.group(1).strip()
             ac = ac.split(',')[0].split()[0]
@@ -526,9 +558,17 @@ def get_video_info(video_info):
         if m_audio_size:
             total_bytes += parse_size_value(m_audio_size.group(1), m_audio_size.group(2))
 
-        m_time = re.search(r"time=\s*([0-9:.]+)", video_info)
-        if total_bytes > 0 and m_time:
-            secs = _parse_time_to_seconds(m_time.group(1))
+        # The LAST `time=`, not the first. `-stats` emits a progress line every
+        # ~0.5s and the muxing summary reports the *cumulative* final byte total,
+        # so pairing those bytes with the first progress tick inflates speed
+        # badly (measured on rtmp: 7446KiB paired with the first tick's 3.12s
+        # gave 1.56 MB/s when the true rate, 7446KiB over the final 15.00s, is
+        # 0.485 MB/s -- a 3.2x error). findall[-1] is the final tick, matching
+        # the total. (When only one line exists, first == last and nothing
+        # changes.)
+        times = re.findall(r"time=\s*([0-9:.]+)", video_info)
+        if total_bytes > 0 and times:
+            secs = _parse_time_to_seconds(times[-1])
             if secs > 0:
                 speed_val = total_bytes / secs / 1024.0 / 1024.0
     except Exception:
@@ -538,14 +578,14 @@ def get_video_info(video_info):
         try:
             m_lsize = re.search(r"Lsize=\s*([0-9]+(?:\.[0-9]+)?)\s*(KiB|kB|MiB|B|kb|KB)?", video_info, re.IGNORECASE)
             m_size = re.search(r"size=\s*([0-9]+(?:\.[0-9]+)?)\s*(KiB|kB|MiB|B|kb|KB)?", video_info, re.IGNORECASE)
-            m_time = re.search(r"time=\s*([0-9:.]+)", video_info)
+            times = re.findall(r"time=\s*([0-9:.]+)", video_info)
             size_bytes = 0.0
             if m_lsize and m_lsize.group(1).upper() != "N/A":
                 size_bytes = parse_size_value(m_lsize.group(1), m_lsize.group(2))
             elif m_size:
                 size_bytes = parse_size_value(m_size.group(1), m_size.group(2))
-            if size_bytes > 0 and m_time:
-                secs = _parse_time_to_seconds(m_time.group(1))
+            if size_bytes > 0 and times:
+                secs = _parse_time_to_seconds(times[-1])
                 if secs > 0:
                     speed_val = size_bytes / secs / 1024.0 / 1024.0
         except Exception:
@@ -664,7 +704,35 @@ async def get_speed(data, headers=None, ipv6_proxy=None, filter_resolution=open_
                             parsed = get_video_info(ff_out)
                             if parsed:
                                 result['delay'] = int(round((time() - start_time) * 1000))
-                                result['speed'] = parsed['speed']
+                                # `speed` is a real measurement again now that
+                                # ffmpeg_url stream-copies instead of decoding.
+                                # With `-f null` alone the summary sized synthesised
+                                # raw frames (~0.01 MB/s regardless of source, and
+                                # ~0.09 when audio was present -- straddling the
+                                # 0.08 min_speed floor arbitrarily). With `-c copy`
+                                # it sizes the real compressed payload.
+                                #
+                                # Caveat, deliberately not papered over: this is
+                                # payload / *stream presentation time*, so it is
+                                # the stream's average bitrate, not transfer
+                                # throughput. The http path in get_speed_with_download
+                                # divides by wall-clock elapsed instead, so the two
+                                # numbers are not strictly comparable -- the bitrate
+                                # of a 4.04 Mbit/s source reads ~0.48 MB/s here
+                                # while a burst download of the same stream can read
+                                # higher. It is still a sound "is this source real
+                                # and alive, and roughly what size is it" signal,
+                                # which is what the speed filter needs.
+                                #
+                                # Only adopt a finite positive figure. If the
+                                # transport cannot be stream-copied (or emits no
+                                # muxing summary) get_video_info returns None and
+                                # `speed` keeps its initial 0 -- exactly the
+                                # pre-existing behaviour, so this can only improve
+                                # detection, never regress it.
+                                parsed_speed = parsed['speed']
+                                if parsed_speed and math.isfinite(parsed_speed):
+                                    result['speed'] = parsed_speed
                                 result['resolution'] = parsed['resolution']
                                 result['fps'] = parsed['fps']
                                 result['video_codec'] = parsed['video_codec']

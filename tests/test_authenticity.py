@@ -160,18 +160,17 @@ def test_deep_probe_pass_mutates_top_n(monkeypatch):
     import asyncio
     import utils.channel as channel
 
-    async def fake_keep(url, headers=None, sample_seconds=4, timeout=15):
-        return 0.5 if "dup" in url else 1.0
+    async def fake_signals(url, declared_resolution=None, lower_resolution=None,
+                           headers=None, frames=None, timeout=15):
+        return {
+            "keep_ratio": 0.5 if "dup" in url else 1.0,
+            "ssim": 0.99 if "upscale" in url else 0.95,
+        }
 
-    async def fake_ssim(url, declared_resolution, lower_resolution, headers=None,
-                        sample_seconds=4, timeout=15):
-        return 0.99 if "upscale" in url else 0.95
-
-    # measure_* are module-level names in channel (imported), so patchable here.
+    # measure_signals is a module-level name in channel (imported), so patchable here.
     # config.open_deep_probe / deep_probe_top_n are properties — do NOT setattr them;
     # rely on the defaults written to config.ini (open_deep_probe=True, top_n=5).
-    monkeypatch.setattr(channel, "measure_keep_ratio", fake_keep)
-    monkeypatch.setattr(channel, "measure_upscale_ssim", fake_ssim)
+    monkeypatch.setattr(channel, "measure_signals", fake_signals)
     # Force the warm-mode gate to pass deterministically (open_history defaults
     # True; cache.gz may be absent in the test environment).
     monkeypatch.setattr(channel.os.path, "exists", lambda p: True)
@@ -193,3 +192,284 @@ def test_deep_probe_pass_mutates_top_n(monkeypatch):
     assert up["a_res"] < 1.0
     assert abs(dup["a_fps"] - fps_score(25) / fps_score(50)) < 1e-9
     assert honest.get("a_res", 1.0) == 1.0
+
+
+# --- regression: real ffmpeg output format for mpdecimate decisions ---------
+# ffmpeg prefixes decision lines with its similarity counters, so the decision
+# word is not directly after the bracket. The original regex only matched clean
+# lines, so every real "drop" was missed, keep-ratio was always 1.0, and the fps
+# anti-fake never penalised anything.
+
+_REAL_KEEP = (
+    "[Parsed_mpdecimate_0 @ 0x93b048cc0] keep pts:0 pts_time:0 "
+    "drop_count:-1 keep_count:0\n"
+)
+_REAL_DROP = (
+    "[Parsed_mpdecimate_0 @ 0x93b048cc0] lo:6<1188 lo:0<290 lo:3<290 "
+    "drop pts:256 pts_time:0.02 drop_count:1 keep_count:-1\n"
+)
+
+
+def test_keep_ratio_parses_prefixed_ffmpeg_output():
+    """Drops must be counted even when ffmpeg prefixes the line."""
+    from utils.ffmpeg.deep_probe import _parse_mpdecimate_keep_ratio
+    stderr = _REAL_KEEP + _REAL_DROP + _REAL_KEEP + _REAL_DROP
+    ratio = _parse_mpdecimate_keep_ratio(stderr)
+    assert ratio is not None
+    assert abs(ratio - 2 / 4) < 1e-9, f"expected 0.5, got {ratio}"
+
+
+def test_keep_ratio_declines_static_content():
+    """
+    A static card is dropped wholesale by mpdecimate for a legitimate reason
+    (nothing moved), which is indistinguishable from duplicated frames. The ratio
+    must be declined rather than reported as an fps fake.
+    """
+    from utils.ffmpeg.deep_probe import _parse_mpdecimate_keep_ratio
+    static = (
+        "[Parsed_mpdecimate_0 @ 0x1] lo:0<1188 lo:0<290 lo:0<290 "
+        "drop pts:256 pts_time:0.02 drop_count:1 keep_count:-1\n"
+    ) * 10
+    assert _parse_mpdecimate_keep_ratio(static) is None
+
+
+def test_is_static_content_detection():
+    from utils.ffmpeg.deep_probe import _is_static_content
+    static = (
+        "[Parsed_mpdecimate_0 @ 0x1] lo:0<1188 lo:0<290 lo:0<290 "
+        "drop pts:256 pts_time:0.02 drop_count:1 keep_count:-1\n"
+    ) * 10
+    moving = (_REAL_KEEP + _REAL_DROP) * 5
+    assert _is_static_content(static) is True
+    assert _is_static_content(moving) is False
+    assert _is_static_content("") is False
+
+
+def test_measure_signals_declines_both_signals_for_static(monkeypatch):
+    """
+    Static content must yield NO evidence for either signal. SSIM is ~1.0 on a
+    flat frame regardless of scaling, so leaving it unset would flag an honest
+    slate as an upscale.
+    """
+    import asyncio
+    from utils.ffmpeg import deep_probe as dp
+
+    async def fake_run(args, timeout):
+        return (
+            "[Parsed_mpdecimate_0 @ 0x1] lo:0<1188 lo:0<290 lo:0<290 "
+            "drop pts:256 pts_time:0.02 drop_count:1 keep_count:-1\n"
+        ) * 10 + "[Parsed_ssim_2 @ 0x1] SSIM All:0.999 (30.0)\n"
+
+    monkeypatch.setattr(dp, "_run", fake_run)
+    monkeypatch.setattr(dp, "get_ffmpeg_semaphore", lambda: __import__("contextlib").nullcontext(None))
+    signals = asyncio.run(dp.measure_signals("http://e.test/s", "1920x1080", "1280x720"))
+    assert signals["keep_ratio"] is None
+    assert signals["ssim"] is None
+    assert signals.get("static") is True
+
+
+# --- #4: deep-probe deduplication across per-source pipelines --------------
+# deep_probe_pass runs at the end of every per-source test_speed(), and sources
+# are fanned out concurrently (source_sem = Semaphore(5)). The same finalist URL
+# was therefore deep-probed once per source carrying it. A naive "already
+# probed?" cache does NOT fix this: all five look before any writes, miss, and
+# all spawn. These tests pin the single-flight behaviour that does.
+
+def _fake_measure_counter(monkeypatch, delay=0.0):
+    """Patch channel.measure_signals with a deliberately slow counting fake."""
+    import asyncio
+    import utils.channel as channel
+
+    calls = []
+
+    async def fake_signals(url, declared_resolution=None, lower_resolution=None,
+                           headers=None, frames=None, timeout=15):
+        calls.append((url, declared_resolution, lower_resolution))
+        if delay:
+            await asyncio.sleep(delay)
+        return {"keep_ratio": 1.0, "ssim": 0.95}
+
+    monkeypatch.setattr(channel, "measure_signals", fake_signals)
+    monkeypatch.setattr(channel.os.path, "exists", lambda p: True)
+    channel.reset_deep_probe_cache()
+    return calls
+
+
+def _item(url, res="1920x1080", fps="25"):
+    return {"url": url, "delay": 100, "speed": 5.0, "resolution": res,
+            "fps": fps, "bitrate": 5_000_000}
+
+
+def test_deep_probe_memoises_within_a_run(monkeypatch):
+    """Re-running the pass over the same finalist must not spawn again."""
+    import asyncio
+    import utils.channel as channel
+
+    calls = _fake_measure_counter(monkeypatch)
+    grouped = {"cat": {"ch": [_item("http://x/1")]}}
+
+    asyncio.run(channel.deep_probe_pass(grouped))
+    asyncio.run(channel.deep_probe_pass(grouped))
+    asyncio.run(channel.deep_probe_pass(grouped))
+
+    assert len(calls) == 1, f"expected 1 spawn across 3 passes, got {len(calls)}"
+
+
+def test_deep_probe_single_flights_concurrent_sources(monkeypatch):
+    """
+    The regression that matters: sources probe concurrently, so the cache is
+    cold for all of them at once. Only one spawn may result.
+    """
+    import asyncio
+    import utils.channel as channel
+
+    calls = _fake_measure_counter(monkeypatch, delay=0.05)
+
+    async def main():
+        # Five sources, same finalist URL, awaited together -- the real shape.
+        await asyncio.gather(*[
+            channel.deep_probe_pass({"cat": {"ch": [_item("http://shared/1")]}})
+            for _ in range(5)
+        ])
+
+    asyncio.run(main())
+    assert len(calls) == 1, f"expected 1 shared spawn, got {len(calls)}"
+
+
+def test_deep_probe_keyed_on_declared_resolution(monkeypatch):
+    """Different declared resolutions need different comparisons -> 2 spawns."""
+    import asyncio
+    import utils.channel as channel
+
+    calls = _fake_measure_counter(monkeypatch)
+
+    async def main():
+        await asyncio.gather(
+            channel.deep_probe_pass({"cat": {"ch": [_item("http://same/1", "1920x1080")]}}),
+            channel.deep_probe_pass({"cat": {"ch": [_item("http://same/1", "1280x720")]}}),
+        )
+
+    asyncio.run(main())
+    assert len(calls) == 2, f"expected 2 spawns for 2 resolutions, got {len(calls)}"
+
+
+def test_deep_probe_skips_items_already_carrying_factors(monkeypatch):
+    """A dict with both factors attached is not re-probed."""
+    import asyncio
+    import utils.channel as channel
+
+    calls = _fake_measure_counter(monkeypatch)
+    done = _item("http://done/1")
+    done.update({"a_res": 1.0, "a_fps": 1.0})
+
+    asyncio.run(channel.deep_probe_pass({"cat": {"ch": [done]}}))
+    assert calls == [], "already-scored item must not spawn a probe"
+
+
+def test_deep_probe_follower_cancellation_does_not_kill_shared_spawn(monkeypatch):
+    """Cancelling one waiter must not abort the probe the others depend on."""
+    import asyncio
+    import utils.channel as channel
+
+    calls = _fake_measure_counter(monkeypatch, delay=0.05)
+    item_a = _item("http://cancel/1")
+    item_b = _item("http://cancel/1")
+    sem = asyncio.Semaphore(2)
+    auth = {"ssim_low": 0.96, "ssim_high": 0.985}
+
+    async def main():
+        leader = asyncio.ensure_future(
+            channel._deep_probe_one(item_a, {}, auth, sem)
+        )
+        await asyncio.sleep(0.01)          # let the leader register the spawn
+        follower = asyncio.ensure_future(
+            channel._deep_probe_one(item_b, {}, auth, sem)
+        )
+        await asyncio.sleep(0.01)
+        follower.cancel()                   # abandon one waiter
+        await leader                        # the shared spawn must still finish
+        return item_a
+
+    result = asyncio.run(main())
+    assert len(calls) == 1
+    assert "a_res" in result, "leader lost its result to follower cancellation"
+
+
+def test_deep_probe_result_from_previous_run_is_not_served(monkeypatch):
+    """A probe that finishes after a reset belongs to a dead run -- discard it."""
+    import asyncio
+    import utils.channel as channel
+
+    calls = _fake_measure_counter(monkeypatch, delay=0.05)
+
+    async def main():
+        first = asyncio.ensure_future(
+            channel.deep_probe_pass({"cat": {"ch": [_item("http://stale/1")]}})
+        )
+        await asyncio.sleep(0.01)      # probe is in flight
+        channel.reset_deep_probe_cache()   # new run starts mid-probe
+        await asyncio.gather(first, return_exceptions=True)
+        # A fresh pass for the same URL must spawn again rather than reuse it.
+        await channel.deep_probe_pass({"cat": {"ch": [_item("http://stale/1")]}})
+
+    asyncio.run(main())
+    assert len(calls) == 2, f"stale result was reused; spawns={len(calls)}"
+
+
+def test_stale_leader_callback_does_not_evict_a_new_leader(monkeypatch):
+    """
+    Regression: the done-callback must only evict its OWN entry.
+
+    Sequence that broke single-flight: leader A registers under key K -> reset()
+    cancels A and clears the dict -> leader B registers under the same K -> A's
+    done-callback fires and popped K unconditionally, evicting B. A third caller
+    then saw an empty slot and spawned a duplicate probe.
+    """
+    import asyncio
+    import utils.channel as channel
+
+    calls = []
+
+    async def fake_leader(url, **kwargs):
+        calls.append(url)
+        await asyncio.sleep(0.2)
+        return {"keep_ratio": 1.0, "ssim": 0.95}
+
+    monkeypatch.setattr(channel, "measure_signals", fake_leader)
+
+    async def main():
+        channel.reset_deep_probe_cache()
+        key = ("k",)
+        sem = asyncio.Semaphore(2)
+
+        old = asyncio.ensure_future(
+            channel._probe_signals_cached(key, "http://x/1", "1920x1080", "1280x720",
+                                          None, 25, 5, sem)
+        )
+        await asyncio.sleep(0.02)
+
+        channel.reset_deep_probe_cache()          # cancels `old`, clears dict
+
+        new = asyncio.ensure_future(
+            channel._probe_signals_cached(key, "http://x/1", "1920x1080", "1280x720",
+                                          None, 25, 5, sem)
+        )
+        await asyncio.sleep(0.02)
+        assert key in channel._deep_probe_inflight
+
+        # Let the cancelled leader's done-callback run.
+        await asyncio.sleep(0.05)
+        assert key in channel._deep_probe_inflight, (
+            "a stale leader's callback evicted the live leader"
+        )
+
+        follower = asyncio.ensure_future(
+            channel._probe_signals_cached(key, "http://x/1", "1920x1080", "1280x720",
+                                          None, 25, 5, sem)
+        )
+        await asyncio.gather(new, follower, return_exceptions=True)
+
+    asyncio.run(main())
+    assert len(calls) == 2, (
+        f"expected one spawn per run (2), got {len(calls)} -- single-flight broke"
+    )

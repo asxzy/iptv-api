@@ -28,6 +28,19 @@ INPUT_BOUND_ARGS = [
     "-rw_timeout", "5000000",
 ]
 
+# Drop ffmpeg/ffprobe to a single decode thread.
+#
+# Benchmarked on 1080p h264: threads=1 costs 0.180s CPU, threads=4 costs 0.263s
+# and threads=8 costs 0.307s, for ~0.07s of wall-clock gain. Since the scan runs
+# many probes concurrently behind get_ffmpeg_semaphore(), spawning default-sized
+# thread pools per probe inflates total CPU far more than the wall time it saves
+# -- and on a cgroup-limited container they contend rather than parallelise.
+THREAD_ARGS = ["-threads", "1"]
+
+# Pinning filter threads to 1 explicitly; otherwise libavfilter sizes its pool
+# from the host core count and can still oversubscribe a CPU-limited container.
+FILTER_THREAD_ARGS = ["-filter_threads", "1"]
+
 _ffmpeg_semaphore = None
 
 
