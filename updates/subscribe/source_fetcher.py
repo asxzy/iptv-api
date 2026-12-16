@@ -21,6 +21,12 @@ Public API
     Bounded-concurrency async iterator over many sources, yielding each
     outcome as soon as it completes.
 
+``stream_available_sources(...)``
+    Source-health-aware wrapper around ``stream_source_entries``: skips
+    quarantined sources, claims half-open probes through the
+    ``SourceHealthManager``, records each outcome (yield + quarantine) and
+    optionally reuses fresh successful snapshots.
+
 ``save_source_snapshot`` / ``read_source_snapshot`` / ``load_source_snapshot``
 / ``snapshot_is_fresh``
     Atomic JSON (optionally gzip) persistence of one outcome per file so a
@@ -73,6 +79,7 @@ __all__ = [
     "classify_fetch_exception",
     "fetch_source_entries",
     "stream_source_entries",
+    "stream_available_sources",
     "save_source_snapshot",
     "read_source_snapshot",
     "load_source_snapshot",
@@ -616,6 +623,118 @@ async def stream_source_entries(
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+
+
+# ---------------------------------------------------------------------------
+# stream_available_sources
+# ---------------------------------------------------------------------------
+
+
+async def stream_available_sources(
+    sources: Iterable[Any],
+    health_manager: Any,
+    *,
+    max_concurrency: int = 5,
+    normalized_names: set[str] | None = None,
+    whitelist: list[str] | None = None,
+    channel_items: Mapping[str, Any] | None = None,
+    open_unmatch_category: bool | None = None,
+    fetch_fn: Callable | None = None,
+    mark_disabled: Callable[[str, str], None] | None = None,
+    use_snapshots: bool = False,
+    on_skip: Callable[[Any], Any] | None = None,
+    now: float | Callable[[], float] | None = None,
+) -> AsyncIterator[SourceFetchOutcome]:
+    """Yield one ``SourceFetchOutcome`` per due source, health-managed.
+
+    Wraps :func:`stream_source_entries` with a
+    :class:`utils.scan.source_health.SourceHealthManager`:
+
+    * Sources that are quarantined with a live cooldown are skipped (and
+      reported through ``on_skip`` when given).  Skipped sources consume no
+      yield attempt.
+    * A quarantined source whose cooldown expired is admitted only when
+      ``health_manager.claim_probe(source)`` succeeds, so at most one
+      half-open probe runs at a time.
+    * Every completed fetch is recorded through
+      ``health_manager.record_outcome(outcome, now=...)`` before it is yielded,
+      so store yield/quarantine state is already current for the consumer.
+    * With ``use_snapshots=True`` a fresh successful cached snapshot is yielded
+      directly (re-fetches nothing, counts no new attempt).
+    * Cancellation releases only the in-flight probe claims without recording
+      an outcome (no penalty) and re-raises ``CancelledError``.
+    """
+    source_list = list(sources)
+    if not source_list:
+        return
+
+    def _current_time() -> float | None:
+        if now is None:
+            return None
+        return float(now() if callable(now) else now)
+
+    def _source_of(entry: Any) -> str:
+        return _source_url(entry)
+
+    claimed: list[str] = []
+    snapshots: list[tuple[str, SourceFetchOutcome]] = []
+    due: list[tuple[str, Any]] = []
+
+    for entry in source_list:
+        source = _source_of(entry)
+        at = _current_time()
+        if not health_manager.is_available(source, now=at):
+            if on_skip is not None:
+                await _maybe_await(on_skip(entry))
+            continue
+        if not health_manager.claim_probe(source, now=at):
+            if on_skip is not None:
+                await _maybe_await(on_skip(entry))
+            continue
+        claimed.append(source)
+        if use_snapshots:
+            cached = health_manager.cached_outcome(source, now=at)
+            if cached is not None:
+                snapshots.append((source, cached))
+                continue
+        due.append((source, entry))
+
+    def _release(source: str) -> None:
+        if source in claimed:
+            claimed.remove(source)
+        health_manager.release_probe(source)
+
+    try:
+        for source, cached in snapshots:
+            _release(source)
+            yield cached
+
+        if not due:
+            return
+
+        stream = stream_source_entries(
+            [entry for _, entry in due],
+            max_concurrency=max_concurrency,
+            normalized_names=normalized_names,
+            whitelist=whitelist,
+            channel_items=channel_items,
+            open_unmatch_category=open_unmatch_category,
+            fetch_fn=fetch_fn,
+            mark_disabled=mark_disabled,
+            now=now,
+        )
+        try:
+            async for outcome in stream:
+                _release(outcome.source)
+                health_manager.record_outcome(outcome, now=_current_time())
+                yield outcome
+        finally:
+            await stream.aclose()
+    finally:
+        # Any claim still held belongs to a fetch that was cancelled or whose
+        # consumer stopped early: release it without penalising the source.
+        for source in list(claimed):
+            _release(source)
 
 
 # ---------------------------------------------------------------------------
