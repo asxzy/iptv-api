@@ -36,6 +36,38 @@ def get_resolution_value(resolution_str):
         return 0
 
 
+def _scan_float(parser, key, fallback):
+    """Read a float from [Settings], falling back on any parse/lookup error."""
+    try:
+        value = parser.getfloat("Settings", key, fallback=fallback)
+    except (TypeError, ValueError, configparser.Error):
+        return float(fallback)
+    if value is None:
+        return float(fallback)
+    return float(value)
+
+
+def _scan_positive_float(parser, key, fallback):
+    value = _scan_float(parser, key, fallback)
+    return value if value > 0 else float(fallback)
+
+
+def _scan_non_negative_float(parser, key, fallback):
+    value = _scan_float(parser, key, fallback)
+    return value if value >= 0 else 0.0
+
+
+def _scan_int(parser, key, fallback):
+    """Read an int from [Settings], falling back on any parse/lookup error."""
+    try:
+        value = parser.getint("Settings", key, fallback=fallback)
+    except (TypeError, ValueError, configparser.Error):
+        return int(fallback)
+    if value is None:
+        return int(fallback)
+    return int(value)
+
+
 class ConfigManager:
 
     def __init__(self):
@@ -508,6 +540,112 @@ class ConfigManager:
         except (TypeError, ValueError):
             return 30.0
         return value if value > 0 else 30.0
+
+    # ------------------------------------------------------------------
+    # Scanner / scheduler knobs
+    # ------------------------------------------------------------------
+    # All scanner settings are read from the [Settings] section so they work
+    # with the normal environment override path.  Every property is total:
+    # a missing, blank or malformed value falls back to the documented
+    # default and never raises, because a config typo must not break a scan.
+
+    @property
+    def open_scan_persist(self):
+        """Persist scan state between runs (durable lease/TTL scheduling)."""
+        try:
+            return self.config.getboolean(
+                "Settings", "open_scan_persist", fallback=True
+            )
+        except (TypeError, ValueError, configparser.Error):
+            return True
+
+    @property
+    def scan_state_db_path(self):
+        """SQLite path for durable scanner state."""
+        try:
+            value = self.config.get(
+                "Settings", "scan_state_db_path", fallback=""
+            )
+        except (TypeError, configparser.Error):
+            value = ""
+        value = (value or "").strip()
+        return value or "output/data/scan_state.db"
+
+    @property
+    def scan_lease_seconds(self):
+        """How long a worker lease on a scan item stays valid."""
+        return _scan_positive_float(self.config, "scan_lease_seconds", 60.0)
+
+    @property
+    def scan_heartbeat_seconds(self):
+        """Lease heartbeat interval; never longer than the lease itself."""
+        heartbeat = _scan_positive_float(
+            self.config, "scan_heartbeat_seconds", 15.0
+        )
+        lease = self.scan_lease_seconds
+        return heartbeat if heartbeat <= lease else lease
+
+    @property
+    def scan_ttl_seconds(self):
+        """Skip probes whose last success is younger than this; 0 disables TTL."""
+        return _scan_non_negative_float(self.config, "scan_ttl_seconds", 0.0)
+
+    @property
+    def scan_stale_grace_seconds(self):
+        """How long stale-but-known-good results may still be served."""
+        return _scan_non_negative_float(
+            self.config, "scan_stale_grace_seconds", 86400.0
+        )
+
+    @property
+    def scan_backoff_base(self):
+        """Base delay for exponential retry backoff, in seconds."""
+        return _scan_positive_float(self.config, "scan_backoff_base", 60.0)
+
+    @property
+    def scan_backoff_max(self):
+        """Upper bound for retry backoff; never below the base."""
+        maximum = _scan_positive_float(
+            self.config, "scan_backoff_max", 86400.0
+        )
+        return max(maximum, self.scan_backoff_base)
+
+    @property
+    def scan_host_promote_after(self):
+        """Failed URLs on one host before escalating health to host scope."""
+        return max(
+            1, _scan_int(self.config, "scan_host_promote_after", 2)
+        )
+
+    @property
+    def scan_ip_promote_after(self):
+        """Failed hosts on one IP before escalating health to IP scope."""
+        return max(1, _scan_int(self.config, "scan_ip_promote_after", 3))
+
+    @property
+    def scan_half_open_limit(self):
+        """Concurrent trial probes allowed while a circuit is half-open."""
+        return max(1, _scan_int(self.config, "scan_half_open_limit", 1))
+
+    @property
+    def scan_source_quarantine_seconds(self):
+        """How long a failing subscribe source is quarantined; 0 disables."""
+        return _scan_non_negative_float(
+            self.config, "scan_source_quarantine_seconds", 1800.0
+        )
+
+    @property
+    def scan_exploration_quota(self):
+        """Fraction of each scan budget reserved for unproven URLs (0..1)."""
+        quota = _scan_float(self.config, "scan_exploration_quota", 0.1)
+        return min(1.0, max(0.0, quota))
+
+    @property
+    def scan_source_snapshot_ttl_seconds(self):
+        """Reuse a fetched subscribe-source snapshot within this window."""
+        return _scan_non_negative_float(
+            self.config, "scan_source_snapshot_ttl_seconds", 1800.0
+        )
 
     def load(self):
         """
