@@ -623,11 +623,24 @@ def _fetch_single_subscribe_sync(
     open_subscribe_epg=False,
     discovered_epg_urls=None,
     epg_discover_lock=None,
+    diagnostics=None,
 ):
     """Fetch and parse a single subscribe source (sync, may be called from a thread).
 
     Returns {channel_name: [{url, headers, extra_info, origin?, ...}]} or empty dict.
+
+    ``diagnostics`` is an optional dict that is filled in-place with the raw
+    failure details that ``disable_reason`` would otherwise hide:
+    ``content_present``, ``entry_count``, ``disable_reason``, ``request_error``
+    (the underlying exception, if any) and ``parse_error``.  Passing it never
+    changes the returned data or the ``mark_disabled`` callback behaviour.
     """
+    if diagnostics is not None:
+        diagnostics.setdefault("content_present", False)
+        diagnostics.setdefault("entry_count", 0)
+        diagnostics.setdefault("disable_reason", None)
+        diagnostics.setdefault("request_error", None)
+        diagnostics.setdefault("parse_error", None)
     subscribe_url = subscribe_info.get('url') if isinstance(subscribe_info, dict) else subscribe_info
     source_url = subscribe_info.get('source_url', subscribe_url) if isinstance(subscribe_info,
                                                                                 dict) else subscribe_url
@@ -643,6 +656,8 @@ def _fetch_single_subscribe_sync(
         except Exception as e:
             logger.error("Subscribe request failed: %s", e)
             disable_reason = t("msg.auto_disable_request_failed")
+            if diagnostics is not None:
+                diagnostics["request_error"] = e
         if response:
             if hasattr(response, 'text'):
                 response.encoding = "utf-8"
@@ -651,6 +666,9 @@ def _fetch_single_subscribe_sync(
                 content = str(response)
             if not content:
                 disable_reason = t("msg.auto_disable_empty_content")
+            else:
+                if diagnostics is not None:
+                    diagnostics["content_present"] = True
             try:
                 save_url_content('subscribe', subscribe_url, content)
             except Exception:
@@ -698,13 +716,22 @@ def _fetch_single_subscribe_sync(
                                 channels[name].append(value)
                         else:
                             channels[name] = [value]
+                if diagnostics is not None:
+                    diagnostics["entry_count"] = sum(len(v) for v in channels.values())
             if not channels and not disable_reason:
                 disable_reason = t("msg.auto_disable_no_match")
     except Exception as e:
         logger.error(t("msg.error_name_info").format(name=subscribe_url, info=e))
         if not disable_reason:
             disable_reason = t("msg.auto_disable_request_failed")
+        if diagnostics is not None:
+            if diagnostics.get("content_present"):
+                diagnostics["parse_error"] = e
+            elif diagnostics.get("request_error") is None:
+                diagnostics["request_error"] = e
     finally:
+        if diagnostics is not None:
+            diagnostics["disable_reason"] = disable_reason
         if disable_reason:
             mark_disabled(source_url, disable_reason)
         if pbar_update:
@@ -718,14 +745,25 @@ async def fetch_single_subscribe_async(
     normalized_names,
     whitelist,
     mark_disabled=None,
+    diagnostics=None,
+    open_unmatch_category=None,
 ):
     """Async wrapper around _fetch_single_subscribe_sync, runs the sync fetch in a thread.
 
     Returns {channel_name: [{url, headers, extra_info, origin?, ...}]} or empty dict.
+
+    ``diagnostics`` (optional dict, filled in-place) forwards the structured
+    failure details documented on ``_fetch_single_subscribe_sync`` to async
+    callers such as ``updates.subscribe.source_fetcher``.
+
+    ``open_unmatch_category=None`` keeps the existing behaviour of reading
+    ``config.open_unmatch_category``; passing a bool lets a caller keep the
+    parser's name filter in sync with its own categorisation.
     """
     request_timeout = config.request_timeout
     open_headers = config.open_headers
-    open_unmatch_category = config.open_unmatch_category
+    if open_unmatch_category is None:
+        open_unmatch_category = config.open_unmatch_category
     _mode_name = t("name.subscribe")
     logger = get_logger(constants.unmatch_log_path, level=INFO, init=True)
 
@@ -745,6 +783,7 @@ async def fetch_single_subscribe_async(
             logger=logger,
             _mode_name=_mode_name,
             mark_disabled=mark_disabled,
+            diagnostics=diagnostics,
         ),
     )
 
