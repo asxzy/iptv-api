@@ -489,6 +489,25 @@ class ConfigManager:
     def open_proxy(self):
         return self.config.getboolean("Settings", "open_proxy", fallback=True)
 
+    @property
+    def proxy_timeout(self):
+        """
+        Seconds allowed for one upstream playlist fetch in /proxy.
+
+        A playlist is a small text file that healthy CDNs serve in well under a
+        second, so this only needs to absorb a slow-but-alive server. It must stay
+        short because /proxy fetches synchronously on the request thread: a dead
+        upstream holds the thread for the whole timeout, and players hang up
+        (nginx logs 499) before a long timeout expires. Non-positive or
+        unparseable values fall back to the default rather than disabling the
+        bound, so a typo cannot reintroduce an unbounded wait.
+        """
+        try:
+            value = self.config.getfloat("Settings", "proxy_timeout", fallback=8.0)
+        except (TypeError, ValueError):
+            return 8.0
+        return value if value > 0 else 8.0
+
     def load(self):
         """
         Load the config
