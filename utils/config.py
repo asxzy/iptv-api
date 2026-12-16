@@ -494,19 +494,20 @@ class ConfigManager:
         """
         Seconds allowed for one upstream playlist fetch in /proxy.
 
-        A playlist is a small text file that healthy CDNs serve in well under a
-        second, so this only needs to absorb a slow-but-alive server. It must stay
-        short because /proxy fetches synchronously on the request thread: a dead
-        upstream holds the thread for the whole timeout, and players hang up
-        (nginx logs 499) before a long timeout expires. Non-positive or
-        unparseable values fall back to the default rather than disabling the
-        bound, so a typo cannot reintroduce an unbounded wait.
+        A playlist is a small text file, but an overseas origin can take ~20s to
+        answer (measured max 19.92s on a working station) while a dead one never
+        answers at all. The bound must clear the slow-but-alive tail, so it is
+        generous; a dead upstream holding its thread for this long no longer
+        stalls the rest of the service because gunicorn serves on multiple
+        threads (see entrypoint.sh). Non-positive or unparseable values fall
+        back to the default rather than disabling the bound, so a typo cannot
+        reintroduce an unbounded wait.
         """
         try:
-            value = self.config.getfloat("Settings", "proxy_timeout", fallback=8.0)
+            value = self.config.getfloat("Settings", "proxy_timeout", fallback=30.0)
         except (TypeError, ValueError):
-            return 8.0
-        return value if value > 0 else 8.0
+            return 30.0
+        return value if value > 0 else 30.0
 
     def load(self):
         """

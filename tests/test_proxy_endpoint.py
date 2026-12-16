@@ -222,7 +222,7 @@ def test_proxy_timeout_property_guards_bad_values():
     """
     import utils.config as config_mod
 
-    def with_value(raw, fallback=8.0):
+    def with_value(raw, fallback=30.0):
         cfg = config_mod.ConfigManager.__new__(config_mod.ConfigManager)
         cfg.config = config_mod.configparser.ConfigParser()
         cfg.config.add_section("Settings")
@@ -230,10 +230,10 @@ def test_proxy_timeout_property_guards_bad_values():
         return cfg.proxy_timeout
 
     assert with_value("5") == 5.0
-    assert with_value("0") == 8.0, "zero must not mean 'no timeout'"
-    assert with_value("-3") == 8.0
-    assert with_value("abc") == 8.0
-    assert with_value("") == 8.0
+    assert with_value("0") == 30.0, "zero must not mean 'no timeout'"
+    assert with_value("-3") == 30.0
+    assert with_value("abc") == 30.0
+    assert with_value("") == 30.0
 
 
 # ---------------------------------------------------------------------------
