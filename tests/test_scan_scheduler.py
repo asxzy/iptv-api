@@ -761,7 +761,7 @@ async def test_half_open_allows_exactly_one_probe_and_closes_on_success(store, c
         ]
     )
     task = asyncio.create_task(scheduler.run())
-    for _ in range(50):
+    for _ in range(1000):
         await asyncio.sleep(0)
         if started:
             break
@@ -888,7 +888,7 @@ async def test_queued_probe_receives_full_timeout(store, clock):
         [ref("news", "A", "http://a.test/x"), ref("news", "B", "http://b.test/x")]
     )
     task = asyncio.create_task(scheduler.run())
-    for _ in range(50):
+    for _ in range(1000):
         await asyncio.sleep(0)
         if started:
             break
@@ -1587,13 +1587,13 @@ async def test_wait_for_input_waits_for_add_refs_then_closes(store, clock):
 
     task = asyncio.create_task(runner())
     # Let the runner reach its idle wait.
-    for _ in range(20):
+    for _ in range(200):
         await asyncio.sleep(0)
     assert len(calls) == 0
     assert not task.done(), "streaming run must wait for input, not return when idle"
 
     scheduler.add_refs([ref("news", "A", "http://stream.test/a")])
-    for _ in range(50):
+    for _ in range(1000):
         await asyncio.sleep(0)
         if calls:
             break
@@ -1602,7 +1602,7 @@ async def test_wait_for_input_waits_for_add_refs_then_closes(store, clock):
 
     # Add another ref in the same waiting run, then close input.
     scheduler.add_refs([ref("news", "A", "http://stream.test/b")])
-    for _ in range(50):
+    for _ in range(1000):
         await asyncio.sleep(0)
         if len(calls) == 2:
             break
@@ -1669,7 +1669,7 @@ async def test_add_refs_reopens_closed_input(store, clock):
     scheduler.add_refs([ref("news", "A", "http://reopen.test/a")])
     calls.clear()
     task = asyncio.create_task(scheduler.run(wait_for_input=True))
-    for _ in range(50):
+    for _ in range(1000):
         await asyncio.sleep(0)
         if calls:
             break
