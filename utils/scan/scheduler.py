@@ -769,8 +769,8 @@ class ScanScheduler:
         earliest in-memory deferral when the store has no pending retry.
         """
         key = item.unit_key
-        self.store.release_lease(key, self.owner, now=now)
-        self._deferred_until[key] = retry_at
+        if self.store.release_lease(key, self.owner, now=now):
+            self._deferred_until[key] = retry_at
 
     def _release_quietly(self, unit_key: str) -> None:
         try:
