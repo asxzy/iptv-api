@@ -1,4 +1,4 @@
-"""Tests for utils.scan.priority (Wave 1: dedup, priority, yield budget).
+"""Tests for utils.scan.priority (Wave 1: dedup, priority).
 
 Run with the project's working interpreter (local broken certifi shim):
     PYTHONPATH=/Users/asxzy/.cache/uv/archive-v0/17RNgIuEdJKDpmHbB4fE4 python3 -m pytest tests/test_scan_priority.py -q
@@ -15,12 +15,10 @@ import pytest
 from utils.scan.priority import (
     ChannelRef,
     ScanUnit,
-    allocate_source_budget,
     build_units,
     compute_priority,
     headers_fingerprint,
     normalize_url,
-    smoothed_yield,
     sort_units,
     staleness_from,
     unit_key,
@@ -332,135 +330,6 @@ def test_sort_units_accepts_generator():
 
 
 # ---------------------------------------------------------------------------
-# smoothed_yield
-# ---------------------------------------------------------------------------
-
-def test_smoothed_yield_edges():
-    assert smoothed_yield(0, 0) == 0.5
-    assert smoothed_yield(10, 10) > 0.9
-    assert smoothed_yield(10, 10) < 1.0
-    assert smoothed_yield(0, 10) < 0.1
-    assert 0.0 < smoothed_yield(0, 10)
-
-
-def test_smoothed_yield_monotonic_in_success():
-    values = [smoothed_yield(s, 100) for s in (0, 10, 50, 100)]
-    assert values == sorted(values)
-    assert values[-1] > values[0]
-
-
-def test_smoothed_yield_clamps_negative_and_inconsistent_inputs():
-    assert smoothed_yield(-5, -5) == 0.5
-    assert 0.0 <= smoothed_yield(5, -1) <= 1.0
-    # Negative total clamps to 0; success cannot exceed total => (0+1)/(0+2).
-    assert smoothed_yield(5, -1) == 0.5
-    assert smoothed_yield(5, 3) == smoothed_yield(3, 3)
-    assert 0.0 <= smoothed_yield(-1, 10) <= 1.0
-
-
-# ---------------------------------------------------------------------------
-# allocate_source_budget
-# ---------------------------------------------------------------------------
-
-def test_allocate_empty_yields_returns_empty():
-    assert allocate_source_budget({}, 10) == {}
-    assert allocate_source_budget({}, 0) == {}
-
-
-def test_allocate_zero_or_negative_budget_returns_zeros():
-    yields = {"a": (1, 2), "b": (0, 1)}
-    assert allocate_source_budget(yields, 0) == {"a": 0, "b": 0}
-    assert allocate_source_budget(yields, -5) == {"a": 0, "b": 0}
-
-
-@pytest.mark.parametrize("budget", [1, 2, 3, 4, 7, 10, 99, 100])
-def test_allocate_sums_exactly_to_budget(budget):
-    yields = {"a": (9, 10), "b": (5, 10), "c": (0, 10)}
-    allocation = allocate_source_budget(yields, budget)
-    assert set(allocation) == set(yields)
-    assert sum(allocation.values()) == budget
-    assert all(isinstance(v, int) and v >= 0 for v in allocation.values())
-
-
-def test_allocate_exploration_floor_one_per_source():
-    yields = {"a": (1000, 1000), "b": (0, 1000), "c": (0, 1000)}
-    for budget in (3, 5, 20, 100):
-        allocation = allocate_source_budget(yields, budget)
-        assert all(v >= 1 for v in allocation.values()), (budget, allocation)
-
-
-def test_allocate_does_not_let_one_source_dominate():
-    yields = {"dominant": (1000, 1000), "starved": (0, 1000)}
-    allocation = allocate_source_budget(yields, 20)
-    assert allocation["starved"] >= 1
-    assert allocation["dominant"] > allocation["starved"]
-
-
-def test_allocate_exploration_quota_one_is_even():
-    yields = {"a": (100, 100), "b": (0, 100), "c": (0, 100)}
-    allocation = allocate_source_budget(yields, 9, exploration_quota=1.0)
-    assert sum(allocation.values()) == 9
-    assert max(allocation.values()) - min(allocation.values()) <= 1
-
-
-def test_allocate_exploration_quota_zero_still_keeps_floor_and_bias():
-    yields = {"a": (100, 100), "b": (0, 100)}
-    allocation = allocate_source_budget(yields, 100, exploration_quota=0.0)
-    assert sum(allocation.values()) == 100
-    assert allocation["a"] > allocation["b"]
-    assert allocation["b"] >= 1
-
-
-def test_allocate_clamps_out_of_range_exploration_quota():
-    yields = {"a": (10, 10), "b": (0, 10)}
-    for quota in (-1.0, -0.5, 2.0, 5.0):
-        allocation = allocate_source_budget(yields, 10, exploration_quota=quota)
-        assert sum(allocation.values()) == 10
-        assert all(v >= 1 for v in allocation.values())
-
-
-def test_allocate_handles_invalid_and_negative_yields():
-    yields = {"a": (-5, -1), "b": (0, 0), "c": (3, 2)}  # c: success > total
-    allocation = allocate_source_budget(yields, 10)
-    assert sum(allocation.values()) == 10
-    assert all(v >= 1 for v in allocation.values())
-
-
-def test_allocate_budget_smaller_than_source_count():
-    yields = {"a": (10, 10), "b": (5, 10), "c": (0, 10)}
-    allocation = allocate_source_budget(yields, 2)
-    assert sum(allocation.values()) == 2
-    assert all(v in (0, 1) for v in allocation.values())
-    # The two best historical yields win the scarce slots.
-    assert allocation["a"] == 1
-    assert allocation["b"] == 1
-    assert allocation["c"] == 0
-
-
-def test_allocate_is_deterministic_for_ties():
-    yields = {"b": (5, 10), "a": (5, 10), "c": (5, 10)}
-    first = allocate_source_budget(yields, 10)
-    second = allocate_source_budget({"c": (5, 10), "a": (5, 10), "b": (5, 10)}, 10)
-    assert first == second
-    assert sum(first.values()) == 10
-    assert max(first.values()) - min(first.values()) <= 1
-
-
-def test_allocate_proportional_to_smoothed_yield():
-    yields = {"strong": (9, 10), "weak": (0, 10)}
-    allocation = allocate_source_budget(yields, 100, exploration_quota=0.1)
-    assert sum(allocation.values()) == 100
-    assert allocation["strong"] > allocation["weak"]
-
-
-def test_allocate_many_sources_budget_equals_count():
-    yields = {f"s{i}": (i, 10) for i in range(5)}
-    allocation = allocate_source_budget(yields, 5)
-    assert sum(allocation.values()) == 5
-    assert all(v == 1 for v in allocation.values())
-
-
-# ---------------------------------------------------------------------------
 # Purity: importing the module must not pull in config / network deps.
 # ---------------------------------------------------------------------------
 
@@ -487,3 +356,29 @@ def test_import_is_pure():
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "http://example.com/a"
+
+
+def test_package_reexports_shared_contracts():
+    import utils.scan as scan
+
+    for name in (
+        "ErrorClass",
+        "ProbeOutcome",
+        "Scope",
+        "ScanItem",
+        "ScopeHealth",
+        "SourceHealth",
+        "ChannelRef",
+    ):
+        assert name in scan.__all__
+        assert getattr(scan, name) is not None
+    from utils.scan.contracts import ErrorClass, ProbeOutcome, Scope, ScanItem, ScopeHealth, SourceHealth
+    from utils.scan.priority import ChannelRef
+
+    assert scan.ErrorClass is ErrorClass
+    assert scan.ProbeOutcome is ProbeOutcome
+    assert scan.Scope is Scope
+    assert scan.ScanItem is ScanItem
+    assert scan.ScopeHealth is ScopeHealth
+    assert scan.SourceHealth is SourceHealth
+    assert scan.ChannelRef is ChannelRef

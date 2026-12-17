@@ -1262,3 +1262,428 @@ async def test_cancelled_half_open_probe_releases_trial_slot(store, clock):
     health_after = store.get_scope_health(Scope.HOST, "host.test")
     assert health_after.state == CIRCUIT_HALF_OPEN
     assert health_after.half_open_owner is None
+
+
+# ---------------------------------------------------------------------------
+# Zero-TTL completion: each unit probed once per run, revalidated next run
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_zero_ttl_probes_each_unit_once_within_a_run(store, clock):
+    prober, calls, _ = make_prober()
+    scheduler = make_scheduler(store, prober, clock, ttl_seconds=0.0)
+    scheduler.add_refs(
+        [ref("news", "A", f"http://h{i}.test/a") for i in range(3)]
+    )
+    report = await scheduler.run()
+    assert len(calls) == 3
+    assert sorted(c["url"] for c in calls) == [f"http://h{i}.test/a" for i in range(3)]
+    assert report.probed == 3
+    assert report.succeeded == 3
+    assert report.skipped_fresh == 0
+    # Completed without TTL -> due immediately in the store.
+    for unit in scheduler.units.values():
+        item = store.get_item(unit.unit_key)
+        assert item.state == ITEM_DONE
+        assert item.next_retry_at == clock()
+
+
+@pytest.mark.asyncio
+async def test_zero_ttl_completed_items_are_reprobed_on_next_run(store, clock):
+    refs = [ref("news", "A", f"http://a{i}.test/a") for i in range(3)]
+    prober, calls, _ = make_prober()
+    scheduler = make_scheduler(store, prober, clock, ttl_seconds=0.0)
+    scheduler.add_refs(refs)
+    first = await scheduler.run()
+    assert first.probed == 3
+    assert first.skipped_fresh == 0
+    assert len(calls) == 3
+
+    # Fresh scheduler + add_refs on the same store and same fake clock.
+    prober2, calls2, _ = make_prober()
+    scheduler2 = make_scheduler(store, prober2, clock, ttl_seconds=0.0)
+    scheduler2.add_refs(refs)
+    second = await scheduler2.run()
+    assert second.probed == 3
+    assert second.skipped_fresh == 0
+    assert len(calls2) == 3
+
+
+@pytest.mark.asyncio
+async def test_zero_ttl_same_scheduler_run_again_reprobes(store, clock):
+    prober, calls, _ = make_prober()
+    scheduler = make_scheduler(store, prober, clock, ttl_seconds=0.0)
+    scheduler.add_refs([ref("news", "A", "http://a.test/a")])
+    first = await scheduler.run()
+    assert first.probed == 1
+    second = await scheduler.run()
+    assert second.probed == 1
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_zero_ttl_completed_units_do_not_consume_max_items(store, clock):
+    prober, calls, _ = make_prober()
+    scheduler = make_scheduler(store, prober, clock, ttl_seconds=0.0, urls_limit=0)
+    scheduler.add_refs(
+        [ref("news", "A", f"http://h{i}.test/a") for i in range(4)]
+    )
+    report = await scheduler.run(max_items=2)
+    assert report.probed == 2
+    assert len(calls) == 2
+    assert len({c["url"] for c in calls}) == 2
+
+
+# ---------------------------------------------------------------------------
+# Quality rejections during half-open probes must not close circuits
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ok_with_flag", "not_ok_with_error_class"])
+async def test_quality_failure_half_open_probe_leaves_circuits_unclosed_and_releases_slot(
+    store, clock, mode
+):
+    store.open_circuit(Scope.HOST, "host.test", open_until=clock() + 10.0)
+    store.open_circuit(Scope.URL, "http://host.test/a", open_until=clock() + 10.0)
+    failures_before = (
+        store.get_scope_health(Scope.HOST, "host.test").failures,
+        store.get_scope_health(Scope.URL, "http://host.test/a").failures,
+    )
+    clock.advance(11)
+
+    async def behaviour(url, headers):
+        if mode == "ok_with_flag":
+            return ok(url, quality_flags=(ErrorClass.LOW_SPEED,))
+        return ProbeOutcome(
+            url=url,
+            ok=False,
+            error_class=ErrorClass.LOW_SPEED,
+            stage="headers",
+        )
+
+    prober, calls, _ = make_prober(behaviour)
+    scheduler = make_scheduler(store, prober, clock)
+    scheduler.add_refs([ref("news", "A", "http://host.test/a")])
+    report = await scheduler.run()
+    assert len(calls) == 1
+    assert store.get_item(scheduler.units[next(iter(scheduler.units))].unit_key).state == ITEM_DONE
+    # Neither circuit is closed by a quality rejection.
+    host = store.get_scope_health(Scope.HOST, "host.test")
+    url_health = store.get_scope_health(Scope.URL, "http://host.test/a")
+    assert host.state == CIRCUIT_HALF_OPEN
+    assert url_health.state == CIRCUIT_HALF_OPEN
+    # Failure counters are unchanged (no failure evidence was recorded).
+    assert host.failures == failures_before[0]
+    assert url_health.failures == failures_before[1]
+    # The half-open trial slot was released so another probe can acquire it.
+    assert host.half_open_owner is None
+    assert url_health.half_open_owner is None
+    assert store.acquire_half_open(
+        Scope.HOST.value, "host.test", "other", now=clock(), lease_seconds=30.0
+    ) is True
+    assert report.probed >= 1
+
+
+@pytest.mark.asyncio
+async def test_quality_flag_half_open_probe_leaves_host_open_to_retry(store, clock):
+    """A quality rejection never closes the circuit; it stays half-open with
+    the trial slot released so another probe can retry."""
+    store.open_circuit(Scope.HOST, "host.test", open_until=clock() + 10.0)
+    clock.advance(11)
+
+    async def behaviour(url, headers):
+        return ok(url, quality_flags=(ErrorClass.LOW_SPEED,))
+
+    prober, calls, _ = make_prober(behaviour)
+    scheduler = make_scheduler(store, prober, clock, max_concurrency=1)
+    scheduler.add_refs(
+        [
+            ref("news", "A", "http://host.test/a"),
+            ref("news", "A", "http://host.test/b"),
+        ]
+    )
+    await scheduler.run()
+    host = store.get_scope_health(Scope.HOST, "host.test")
+    assert host.state == CIRCUIT_HALF_OPEN
+    assert host.half_open_owner is None
+    assert len(calls) >= 1
+
+
+@pytest.mark.asyncio
+async def test_normal_success_still_closes_breakers(store, clock):
+    store.open_circuit(Scope.HOST, "host.test", open_until=clock() + 10.0)
+    clock.advance(11)
+
+    prober, calls, _ = make_prober()
+    scheduler = make_scheduler(store, prober, clock)
+    scheduler.add_refs([ref("news", "A", "http://host.test/a")])
+    report = await scheduler.run()
+    assert report.probed == 1 and report.succeeded == 1
+    host = store.get_scope_health(Scope.HOST, "host.test")
+    assert host.state == CIRCUIT_CLOSED
+    assert host.failures == 0
+
+
+@pytest.mark.asyncio
+async def test_quality_failure_half_open_probe_commits_result_and_calls_callback_once(
+    store, clock
+):
+    store.open_circuit(Scope.HOST, "host.test", open_until=clock() + 10.0)
+    clock.advance(11)
+    announced = []
+
+    async def callback(item, outcome):
+        stored = store.get_item(item.unit_key)
+        announced.append((stored.state, dict(stored.result or {}), item, outcome))
+
+    async def behaviour(url, headers):
+        return ok(url, quality_flags=(ErrorClass.LOW_SPEED,))
+
+    prober, calls, _ = make_prober(behaviour)
+    scheduler = make_scheduler(store, prober, clock, result_callback=callback)
+    units = scheduler.add_refs([ref("news", "A", "http://host.test/a")])
+    report = await scheduler.run()
+    assert report.succeeded == 1
+    assert len(announced) == 1
+    state, result, item, outcome = announced[0]
+    assert state == ITEM_DONE
+    assert result["quality_flags"] == ["low_speed"]
+    assert item.unit_key == units[0].unit_key
+    health = store.get_scope_health(Scope.HOST, "host.test")
+    assert health.state == CIRCUIT_HALF_OPEN
+    assert health.half_open_owner is None
+    assert health.half_open_until is None
+
+
+# ---------------------------------------------------------------------------
+# scan_half_open_limit: configurable number of concurrent half-open trials
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("half_open_limit,expected_started", [(2, 2), (1, 1)])
+async def test_half_open_limit_controls_concurrent_trial_probes(
+    store, clock, half_open_limit, expected_started
+):
+    store.open_circuit(Scope.HOST, "host.test", open_until=clock() + 10.0)
+    clock.advance(11)
+    gate = asyncio.Event()
+    started: list[str] = []
+
+    async def behaviour(url, headers):
+        started.append(url)
+        await gate.wait()
+        return ok(url)
+
+    prober, calls, _ = make_prober(behaviour)
+    scheduler = make_scheduler(
+        store, prober, clock, half_open_limit=half_open_limit, max_concurrency=2
+    )
+    scheduler.add_refs(
+        [
+            ref("news", "A", "http://host.test/one"),
+            ref("news", "B", "http://host.test/two"),
+        ]
+    )
+    task = asyncio.create_task(scheduler.run())
+    for _ in range(80):
+        await asyncio.sleep(0)
+        if len(started) >= expected_started:
+            break
+    assert len(started) == expected_started
+    gate.set()
+    report = await task
+    assert report.succeeded == expected_started
+    if half_open_limit == 1:
+        assert report.deferred_cooldown >= 1
+    assert _host_health(store, "host.test").state == CIRCUIT_CLOSED
+
+
+
+
+# ---------------------------------------------------------------------------
+# Configurable backoff bounds (scan_backoff_base / scan_backoff_max)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_zero_backoff_config_matches_builtin_policy(store, clock, tmp_path):
+    async def behaviour(url, headers):
+        return fail(url, ErrorClass.CONNECT_TIMEOUT)
+
+    prober, calls, _ = make_prober(behaviour)
+    default_sched = make_scheduler(store, prober, clock)
+    default_sched.add_refs([ref("news", "A", "http://a.test/x")])
+    await default_sched.run()
+    default_item = store.get_item(next(iter(default_sched.units)))
+    default_retry = default_item.next_retry_at
+
+    # Fresh isolated store for explicit 0/0 config (built-in table).
+    store2 = ScanStateStore(str(tmp_path / "zero.db"), clock=clock, lease_seconds=30.0)
+    try:
+        prober2, _, _ = make_prober(behaviour)
+        cfg = FakeConfig(scan_backoff_base=0.0, scan_backoff_max=0.0)
+        sched2 = make_scheduler(store2, prober2, clock, config=cfg)
+        sched2.add_refs([ref("news", "A", "http://a.test/x")])
+        await sched2.run()
+        item2 = store2.get_item(next(iter(sched2.units)))
+        assert item2.next_retry_at == default_retry
+        assert default_item.next_retry_at is not None
+    finally:
+        store2.close()
+
+
+@pytest.mark.asyncio
+async def test_backoff_max_config_caps_large_backoff_class(store, clock):
+    async def behaviour(url, headers):
+        return fail(url, ErrorClass.CONNECT_REFUSED)
+
+    # CONNECT_REFUSED built-in base is 5 minutes; cap at 30s via config.
+    capture = []
+    prober, calls, _ = make_prober(behaviour)
+    scheduler = make_scheduler(
+        store, prober, clock, config=FakeConfig(scan_backoff_base=0.0, scan_backoff_max=30.0)
+    )
+    scheduler.add_refs([ref("news", "A", "http://dead.test/x")])
+    await scheduler.run()
+    item = store.get_item(next(iter(scheduler.units)))
+    now = clock()
+    # Jittered delay is capped at 30s (and above 0); next_retry_at never exceeds now+30.
+    assert item.state == ITEM_FAILED
+    assert 0.0 < item.next_retry_at - now <= 30.0 + 1e-6
+    # The opened host circuit is capped too.
+    host = store.get_scope_health(Scope.HOST, "dead.test")
+    assert host.state == CIRCUIT_OPEN
+    assert 0.0 < host.open_until - now <= 30.0 + 1e-6
+
+
+@pytest.mark.asyncio
+async def test_backoff_base_config_raises_floor(store, clock):
+    async def behaviour(url, headers):
+        return fail(url, ErrorClass.HTTP_SERVER)
+
+    # HTTP_SERVER built-in base is 60s; configured base=120 raises the floor.
+    prober, calls, _ = make_prober(behaviour)
+    scheduler = make_scheduler(
+        store, prober, clock, config=FakeConfig(scan_backoff_base=120.0, scan_backoff_max=0.0)
+    )
+    scheduler.add_refs([ref("news", "A", "http://srv.test/x")])
+    await scheduler.run()
+    item = store.get_item(next(iter(scheduler.units)))
+    now = clock()
+    assert 0.75 * 120.0 <= item.next_retry_at - now <= 120.0
+
+
+# ---------------------------------------------------------------------------
+# Streaming input: wait_for_input / close_input / add_refs reopen
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_wait_for_input_waits_for_add_refs_then_closes(store, clock):
+    prober, calls, _ = make_prober()
+    scheduler = make_scheduler(store, prober, clock)
+    reports = []
+
+    async def runner():
+        reports.append(await scheduler.run(wait_for_input=True))
+
+    task = asyncio.create_task(runner())
+    # Let the runner reach its idle wait.
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert len(calls) == 0
+    assert not task.done(), "streaming run must wait for input, not return when idle"
+
+    scheduler.add_refs([ref("news", "A", "http://stream.test/a")])
+    for _ in range(50):
+        await asyncio.sleep(0)
+        if calls:
+            break
+    assert len(calls) == 1
+    assert not task.done(), "input is still open, scheduler should keep waiting"
+
+    # Add another ref in the same waiting run, then close input.
+    scheduler.add_refs([ref("news", "A", "http://stream.test/b")])
+    for _ in range(50):
+        await asyncio.sleep(0)
+        if len(calls) == 2:
+            break
+    scheduler.close_input()
+    await asyncio.wait_for(task, timeout=2.0)
+    assert reports, "run returned a report"
+    report = reports[0]
+    assert sorted(c["url"] for c in calls) == [
+        "http://stream.test/a",
+        "http://stream.test/b",
+    ]
+    assert report.probed == 2
+    assert report.succeeded == 2
+    assert report.total_items == 2
+
+
+@pytest.mark.asyncio
+async def test_wait_for_input_returns_promptly_on_stop(store, clock):
+    prober, calls, _ = make_prober()
+    scheduler = make_scheduler(store, prober, clock)
+    task = asyncio.create_task(scheduler.run(wait_for_input=True))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not task.done()
+    await scheduler.stop("bye")
+    report = await asyncio.wait_for(task, timeout=2.0)
+    assert report.probed == 0
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_wait_for_input_returns_promptly_on_stop_event(store, clock):
+    prober, calls, _ = make_prober()
+    stop_event = asyncio.Event()
+    scheduler = make_scheduler(store, prober, clock, stop_event=stop_event)
+    task = asyncio.create_task(scheduler.run(wait_for_input=True))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not task.done()
+    stop_event.set()
+    report = await asyncio.wait_for(task, timeout=2.0)
+    assert report.probed == 0
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_wait_for_input_returns_immediately_when_already_closed(store, clock):
+    prober, calls, _ = make_prober()
+    scheduler = make_scheduler(store, prober, clock)
+    scheduler.close_input()
+    report = await asyncio.wait_for(scheduler.run(wait_for_input=True), timeout=2.0)
+    assert report.probed == 0
+
+
+@pytest.mark.asyncio
+async def test_add_refs_reopens_closed_input(store, clock):
+    prober, calls, _ = make_prober()
+    scheduler = make_scheduler(store, prober, clock)
+    scheduler.close_input()
+    second = await asyncio.wait_for(scheduler.run(wait_for_input=True), timeout=2.0)
+    assert second.probed == 0
+
+    # add_refs clears the closed flag, so a new streaming run waits again.
+    scheduler.add_refs([ref("news", "A", "http://reopen.test/a")])
+    calls.clear()
+    task = asyncio.create_task(scheduler.run(wait_for_input=True))
+    for _ in range(50):
+        await asyncio.sleep(0)
+        if calls:
+            break
+    assert len(calls) == 1
+    assert not task.done()
+    scheduler.close_input()
+    report = await asyncio.wait_for(task, timeout=2.0)
+    assert report.probed == 1 and report.succeeded == 1
+
+
+@pytest.mark.asyncio
+async def test_default_run_returns_immediately_when_idle(store, clock):
+    prober, calls, _ = make_prober()
+    scheduler = make_scheduler(store, prober, clock)
+    report = await asyncio.wait_for(scheduler.run(), timeout=2.0)
+    assert report.probed == 0
+    assert calls == []

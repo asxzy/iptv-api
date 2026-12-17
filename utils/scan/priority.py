@@ -1,4 +1,4 @@
-"""Pure URL/header dedup, priority scoring and source yield budget allocation.
+"""Pure URL/header dedup and priority scoring.
 
 Wave 1 scanner module.  Imports only the standard library (and, optionally,
 sibling scanner contracts); importing it must not touch config, network, files
@@ -13,7 +13,7 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass, field
-from typing import Iterable, Mapping
+from typing import Iterable
 from urllib.parse import urlsplit, urlunsplit
 
 __all__ = [
@@ -26,8 +26,6 @@ __all__ = [
     "sort_units",
     "compute_priority",
     "staleness_from",
-    "smoothed_yield",
-    "allocate_source_budget",
 ]
 
 
@@ -338,110 +336,3 @@ def build_units(
 def sort_units(units: Iterable[ScanUnit]) -> list[ScanUnit]:
     """Return a new list sorted by priority descending, unit_key ascending."""
     return sorted(units, key=lambda u: (-u.priority, u.unit_key))
-
-
-# ---------------------------------------------------------------------------
-# Source budget allocation
-# ---------------------------------------------------------------------------
-
-def smoothed_yield(success: int, total: int) -> float:
-    """Beta-smoothed source yield ``(success + 1) / (total + 2)``.
-
-    Handles ``total == 0`` -> 0.5.  Negative inputs clamp to 0; ``success``
-    above ``total`` clamps to ``total`` so the result stays in ``(0, 1)``.
-    """
-    s = max(0, int(success))
-    t = max(0, int(total))
-    if s > t:
-        s = t
-    return (s + 1.0) / (t + 2.0)
-
-
-def allocate_source_budget(
-    yields: Mapping[str, tuple[int, int]],
-    budget: int,
-    *,
-    exploration_quota: float = 0.1,
-) -> dict[str, int]:
-    """Allocate ``budget`` scan slots across sources.
-
-    ``yields`` maps source key -> ``(success, total)`` historical counts.
-
-    - ``yields`` empty -> ``{}``.
-    - ``budget <= 0`` -> all zeros for the provided keys.
-    - ``exploration_quota`` is clamped to 0..1 and reserves that fraction of
-      the budget, distributed evenly across sources before the yield-weighted
-      remainder.  Every source gets at least 1 slot whenever
-      ``budget >= len(yields)`` (floor); if ``budget < len(yields)`` the scarce
-      slots go to the highest smoothed yields (key ascending tie-break).
-    - The remaining budget is allocated proportionally to smoothed yield using
-      deterministic largest-remainder rounding with source key ascending as
-      the tie-break.
-    - The result sums to ``budget`` exactly.
-    """
-    keys = list(yields.keys())
-    if not keys:
-        return {}
-    if budget <= 0:
-        return {k: 0 for k in keys}
-
-    n = len(keys)
-    # Deterministic ordering independent of input dict insertion order.
-    ordered = sorted(keys)
-    quota = _clamp01(exploration_quota)
-    if quota > 1.0:
-        quota = 1.0
-
-    alloc: dict[str, int] = {k: 0 for k in ordered}
-
-    # Phase 1: exploration reservation, distributed evenly (largest remainder).
-    exploration_total = int(round(budget * quota))
-    if exploration_total > budget:
-        exploration_total = budget
-    exp_share = {k: exploration_total // n for k in ordered}
-    exp_rem = exploration_total % n
-    for k in ordered[:exp_rem]:
-        exp_share[k] += 1
-    for k in ordered:
-        alloc[k] = exp_share[k]
-
-    remaining = budget - exploration_total
-
-    # Phase 2: proportional allocation of the remainder by smoothed yield.
-    if remaining > 0:
-        yields_norm = {k: smoothed_yield(*yields[k]) for k in ordered}
-        total_yield = sum(yields_norm.values())
-        if total_yield <= 0.0:
-            # Should not happen with Beta smoothing, but stay safe.
-            raw = {k: 0.0 for k in ordered}
-        else:
-            raw = {k: remaining * yields_norm[k] / total_yield for k in ordered}
-        floors = {k: int(math.floor(raw[k])) for k in ordered}
-        for k in ordered:
-            alloc[k] += floors[k]
-        leftover = remaining - sum(floors.values())
-        # Largest remainder; ties by source key ascending (ordered is sorted).
-        remainders = sorted(
-            ordered, key=lambda k: (-(raw[k] - floors[k]), k)
-        )
-        for k in remainders[:leftover]:
-            alloc[k] += 1
-
-    # Phase 3: floor of 1 slot per source when budget allows.  Take slots from
-    # the sources with the most slots first, breaking ties by key descending so
-    # lower keys keep their extra slot (deterministic).
-    if budget >= n:
-        deficit = [k for k in ordered if alloc[k] == 0]
-        for _ in range(len(deficit)):
-            # Recompute which still need a slot and who can donate.
-            needy = next((k for k in ordered if alloc[k] == 0), None)
-            if needy is None:
-                break
-            donor_candidates = [k for k in ordered if alloc[k] > 1]
-            if not donor_candidates:
-                break
-            donor = max(donor_candidates, key=lambda k: (alloc[k], k))
-            alloc[donor] -= 1
-            alloc[needy] += 1
-
-    return alloc

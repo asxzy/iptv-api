@@ -353,13 +353,17 @@ def test_complete_requires_owner_and_applies_ttl(store, clock):
     assert store.complete_item("u", "w1", {}) is False
 
 
-def test_complete_without_ttl_clears_next_retry(store, clock):
+def test_complete_without_ttl_is_immediately_due(store, clock):
     store.upsert_item(ScanItem(unit_key="u", url="u", state=ITEM_FAILED, next_retry_at=clock()))
     store.claim_due("w1")
+    at = clock()
     assert store.complete_item("u", "w1", {"ok": True}) is True
     item = store.get_item("u")
     assert item.state == ITEM_DONE
-    assert item.next_retry_at is None
+    assert item.next_retry_at == at
+    # Done-without-TTL is immediately claimable again rather than never due.
+    claimed = store.claim_due("w2", now=at)
+    assert [c.unit_key for c in claimed] == ["u"]
 
 
 def test_mark_failed_preserves_last_known_good(store, clock):
@@ -548,6 +552,42 @@ def test_acquire_half_open_single_owner_semantics(store, clock):
     clock.advance(31)
     assert store.acquire_half_open("host", "k", "o3") is True
     assert store.get_scope_health("host", "k").half_open_owner == "o3"
+
+
+def test_acquire_half_open_respects_limit_and_reclaims_expired_slots(store, clock):
+    now = clock()
+    store.open_circuit("host", "k", open_until=now + 100, error_class="connect_timeout")
+    clock.advance(101)
+
+    # limit=2 admits two distinct owners for the same key.
+    assert store.acquire_half_open("host", "k", "o1", limit=2) is True
+    assert store.acquire_half_open("host", "k", "o2", limit=2) is True
+    # A third owner is refused while both slots are live.
+    assert store.acquire_half_open("host", "k", "o3", limit=2) is False
+    assert store.get_scope_health("host", "k").state == CIRCUIT_HALF_OPEN
+
+    # Releasing one slot admits the third owner.
+    assert store.release_half_open("host", "k", "o1") is True
+    assert store.acquire_half_open("host", "k", "o3", limit=2) is True
+    assert store.acquire_half_open("host", "k", "o4", limit=2) is False
+
+    # Expired slots are reclaimed once their lease elapses.
+    clock.advance(31)  # o2/o3 default 30s lease expired
+    assert store.acquire_half_open("host", "k", "o4", limit=2) is True
+    assert store.acquire_half_open("host", "k", "o5", limit=2) is True
+
+    # Closing clears every slot; re-opening also clears every slot.
+    store.close_circuit("host", "k")
+    assert store.get_scope_health("host", "k").state == CIRCUIT_CLOSED
+    store.open_circuit("host", "k", open_until=clock(), error_class="http_timeout")
+    assert store.acquire_half_open("host", "k", "o1", limit=2) is True
+    assert store.acquire_half_open("host", "k", "o2", limit=2) is True
+    store.open_circuit("host", "k", open_until=clock() + 60, error_class="http_timeout")
+    # The old slots do not survive the re-open.
+    clock.advance(61)
+    assert store.acquire_half_open("host", "k", "o1", limit=2) is True
+    assert store.acquire_half_open("host", "k", "o2", limit=2) is True
+    assert store.acquire_half_open("host", "k", "o3", limit=2) is False
 
 
 def test_open_and_close_circuit(store, clock):

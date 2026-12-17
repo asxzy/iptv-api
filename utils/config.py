@@ -599,16 +599,13 @@ class ConfigManager:
 
     @property
     def scan_backoff_base(self):
-        """Base delay for exponential retry backoff, in seconds."""
-        return _scan_positive_float(self.config, "scan_backoff_base", 60.0)
+        """Global floor for retry backoff base in seconds; 0 uses built-in policy."""
+        return _scan_non_negative_float(self.config, "scan_backoff_base", 0.0)
 
     @property
     def scan_backoff_max(self):
-        """Upper bound for retry backoff; never below the base."""
-        maximum = _scan_positive_float(
-            self.config, "scan_backoff_max", 86400.0
-        )
-        return max(maximum, self.scan_backoff_base)
+        """Global cap for retry backoff in seconds; 0 uses built-in policy."""
+        return _scan_non_negative_float(self.config, "scan_backoff_max", 0.0)
 
     @property
     def scan_host_promote_after(self):
@@ -633,12 +630,6 @@ class ConfigManager:
         return _scan_non_negative_float(
             self.config, "scan_source_quarantine_seconds", 1800.0
         )
-
-    @property
-    def scan_exploration_quota(self):
-        """Fraction of each scan budget reserved for unproven URLs (0..1)."""
-        quota = _scan_float(self.config, "scan_exploration_quota", 0.1)
-        return min(1.0, max(0.0, quota))
 
     @property
     def scan_source_snapshot_ttl_seconds(self):

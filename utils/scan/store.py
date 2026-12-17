@@ -101,6 +101,15 @@ _SCHEMA = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS half_open_slots (
+        scope TEXT NOT NULL,
+        key TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        expires_at REAL NOT NULL,
+        PRIMARY KEY (scope, key, owner)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS sources (
         source TEXT PRIMARY KEY,
         state TEXT NOT NULL DEFAULT 'active',
@@ -561,7 +570,9 @@ class ScanStateStore:
     ) -> bool:
         at = self._now(now)
         ttl = float(ttl_seconds or 0.0)
-        next_retry_at = at + ttl if ttl > 0 else None
+        # With no TTL a completed item is immediately due for revalidation
+        # (``next_retry_at = completed_at``) rather than silently never due.
+        next_retry_at = at + ttl if ttl > 0 else at
         with self._transaction() as conn:
             cursor = conn.execute(
                 """
@@ -757,20 +768,28 @@ class ScanStateStore:
         *,
         now: float | None = None,
         lease_seconds: float | None = None,
+        limit: int = 1,
     ) -> bool:
-        """Claim the single half-open probe slot for ``(scope, key)``.
+        """Claim a half-open probe slot for ``(scope, key)``.
 
-        Returns ``True`` only for an ``open`` circuit whose cooldown has elapsed,
-        or for a ``half_open`` circuit whose previous holder expired (or was
-        released).  ``closed``/missing circuits return ``False``: the caller
-        should just probe normally.
+        A circuit is eligible when it is ``open`` and its cooldown has elapsed,
+        or when it is already ``half_open`` with a free slot.  Up to ``limit``
+        live owners may hold slots for one key at the same time.  ``closed`` /
+        missing circuits return ``False``: the caller should probe normally.
+        Expired slots are reclaimed in the same transaction.
         """
         at = self._now(now)
         until = at + self._lease(lease_seconds)
         scope_v, key_v = _value(scope), _value(key)
+        try:
+            limit_v = int(limit)
+        except (TypeError, ValueError):
+            limit_v = 1
+        if limit_v < 1:
+            limit_v = 1
         with self._transaction() as conn:
             row = conn.execute(
-                "SELECT state, open_until, half_open_until FROM scope_health "
+                "SELECT state, open_until FROM scope_health "
                 "WHERE scope = ? AND key = ?",
                 (scope_v, key_v),
             ).fetchone()
@@ -781,12 +800,39 @@ class ScanStateStore:
                 open_until = row["open_until"]
                 if open_until is None or open_until > at:
                     return False
-            elif state == CIRCUIT_HALF_OPEN:
-                half_open_until = row["half_open_until"]
-                if half_open_until is not None and half_open_until > at:
-                    return False
-            else:
+                # Cooldown elapsed: promote to half-open for this trial.
+                conn.execute(
+                    """
+                    UPDATE scope_health
+                    SET state = ?, updated_at = ?
+                    WHERE scope = ? AND key = ?
+                    """,
+                    (CIRCUIT_HALF_OPEN, at, scope_v, key_v),
+                )
+            elif state != CIRCUIT_HALF_OPEN:
                 return False
+
+            # Drop expired trial slots, then enforce the live owner count.
+            conn.execute(
+                "DELETE FROM half_open_slots "
+                "WHERE scope = ? AND key = ? AND expires_at <= ?",
+                (scope_v, key_v, at),
+            )
+            count = conn.execute(
+                "SELECT COUNT(*) FROM half_open_slots WHERE scope = ? AND key = ?",
+                (scope_v, key_v),
+            ).fetchone()[0]
+            if count >= limit_v:
+                return False
+            conn.execute(
+                """
+                INSERT INTO half_open_slots (scope, key, owner, expires_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(scope, key, owner) DO UPDATE SET
+                    expires_at = excluded.expires_at
+                """,
+                (scope_v, key_v, owner, until),
+            )
             conn.execute(
                 """
                 UPDATE scope_health
@@ -807,20 +853,55 @@ class ScanStateStore:
     ) -> bool:
         """Release a half-open slot held by ``owner`` (e.g. probe cancelled).
 
-        The circuit state is left as ``half_open`` with no owner, which makes the
-        slot immediately claimable again by the next probe.
+        The circuit state is left as ``half_open``.  When no live slot remains,
+        ``half_open_owner``/``half_open_until`` are cleared so the next probe
+        can claim a slot immediately.
         """
         at = self._now(now)
+        scope_v, key_v = _value(scope), _value(key)
         with self._transaction() as conn:
             cursor = conn.execute(
-                """
-                UPDATE scope_health
-                SET half_open_owner = NULL, half_open_until = NULL, updated_at = ?
-                WHERE scope = ? AND key = ? AND state = ? AND half_open_owner = ?
-                """,
-                (at, _value(scope), key, CIRCUIT_HALF_OPEN, owner),
+                "DELETE FROM half_open_slots "
+                "WHERE scope = ? AND key = ? AND owner = ?",
+                (scope_v, key_v, owner),
             )
-            return bool(cursor.rowcount)
+            deleted = bool(cursor.rowcount)
+            conn.execute(
+                "DELETE FROM half_open_slots "
+                "WHERE scope = ? AND key = ? AND expires_at <= ?",
+                (scope_v, key_v, at),
+            )
+            remaining = conn.execute(
+                "SELECT COUNT(*), MAX(expires_at) FROM half_open_slots "
+                "WHERE scope = ? AND key = ?",
+                (scope_v, key_v),
+            ).fetchone()
+            count = remaining[0] or 0
+            if count == 0:
+                conn.execute(
+                    """
+                    UPDATE scope_health
+                    SET half_open_owner = NULL, half_open_until = NULL, updated_at = ?
+                    WHERE scope = ? AND key = ? AND state = ?
+                    """,
+                    (at, scope_v, key_v, CIRCUIT_HALF_OPEN),
+                )
+            else:
+                # Keep the legacy single-owner fields pointing at a live slot.
+                next_owner = conn.execute(
+                    "SELECT owner FROM half_open_slots "
+                    "WHERE scope = ? AND key = ? ORDER BY expires_at DESC LIMIT 1",
+                    (scope_v, key_v),
+                ).fetchone()[0]
+                conn.execute(
+                    """
+                    UPDATE scope_health
+                    SET half_open_owner = ?, half_open_until = ?, updated_at = ?
+                    WHERE scope = ? AND key = ? AND state = ?
+                    """,
+                    (next_owner, remaining[1], at, scope_v, key_v, CIRCUIT_HALF_OPEN),
+                )
+            return deleted
 
     def open_circuit(
         self,
@@ -832,7 +913,12 @@ class ScanStateStore:
         now: float | None = None,
     ) -> None:
         at = self._now(now)
+        scope_v = _value(scope)
         with self._transaction() as conn:
+            conn.execute(
+                "DELETE FROM half_open_slots WHERE scope = ? AND key = ?",
+                (scope_v, key),
+            )
             conn.execute(
                 """
                 INSERT INTO scope_health
@@ -849,7 +935,7 @@ class ScanStateStore:
                     updated_at = excluded.updated_at
                 """,
                 (
-                    _value(scope),
+                    scope_v,
                     key,
                     CIRCUIT_OPEN,
                     open_until,
@@ -860,7 +946,12 @@ class ScanStateStore:
 
     def close_circuit(self, scope: str, key: str, *, now: float | None = None) -> None:
         at = self._now(now)
+        scope_v = _value(scope)
         with self._transaction() as conn:
+            conn.execute(
+                "DELETE FROM half_open_slots WHERE scope = ? AND key = ?",
+                (scope_v, key),
+            )
             conn.execute(
                 """
                 INSERT INTO scope_health
@@ -876,7 +967,7 @@ class ScanStateStore:
                     half_open_until = NULL,
                     updated_at = excluded.updated_at
                 """,
-                (_value(scope), key, CIRCUIT_CLOSED, at),
+                (scope_v, key, CIRCUIT_CLOSED, at),
             )
 
     def record_scope_failure(
