@@ -3,6 +3,7 @@ import copy
 import datetime
 import functools
 import gzip
+import inspect
 import logging
 import os
 import pickle
@@ -33,12 +34,22 @@ from utils.channel import (
     retain_origin,
     format_channel_name,
     reset_deep_probe_cache,
+    deep_probe_pass,
+    is_valid_speed_result,
 )
+from utils.ffmpeg import check_ffmpeg_installed_status
 from utils.processing_status import status
 from utils.requests.tools import get_redirect_chain_content
 from utils.config import config
 from utils.i18n import t
+from utils.scan.bootstrap import apply_bootstrap
+from utils.scan.priority import ChannelRef, unit_key
+from utils.scan.probe import probe_url_structured
+from utils.scan.scheduler import ScanScheduler
+from utils.scan.source_health import SourceHealthManager
+from utils.scan.store import ScanStateStore
 from utils.speed import clear_cache
+from updates.subscribe.source_fetcher import stream_available_sources
 from utils.tools import (
     get_logger,
     get_pbar_remaining,
@@ -53,6 +64,9 @@ from utils.tools import (
     get_subscribe_entries,
     count_disabled_urls,
     disable_urls_in_file,
+    get_url_host,
+    fast_get_ipv_type,
+    check_url_by_keywords,
 )
 from utils.types import CategoryChannelData
 from utils.whitelist import load_whitelist_maps
@@ -61,6 +75,12 @@ from utils.blacklist import get_blacklist
 logger = get_logger(constants.log_path, init=True)
 
 ProgressCallback = Callable[..., Any]
+
+
+async def _maybe_await(value):
+    if inspect.isawaitable(value):
+        return await value
+    return value
 
 
 class UpdateSource:
@@ -94,6 +114,29 @@ class UpdateSource:
         self.now = None
 
         self.aggregator: Optional[ResultAggregator] = None
+
+        # ---- scanner integration (Wave 3) --------------------------------
+        # Dependency-injection hooks so tests can replace the durable store,
+        # prober, source stream and scheduler without touching the network.
+        self.scan_store = None
+        self.scan_prober = None
+        self.scan_scheduler = None
+        self.scan_scheduler_factory = None
+        self.scan_health_manager = None
+        self.source_fetcher = None
+        self.scan_clock = time
+
+        self._scan_store_owned = False
+        self._scan_metadata: dict[tuple, dict] = {}
+        self._scan_results: dict[str, dict[str, list]] = {}
+        self._scan_channels: set[tuple[str, str]] = set()
+        self._scan_outcomes: list = []
+        self._scan_registered = 0
+        self._scan_completed = 0
+        self._scan_probed = 0
+        self._scan_total = 0
+        self._scan_status_counter = 0
+        self._subscribe_whitelist_entries: list = []
 
     # ----------------------------
     # progress / pbar
@@ -372,6 +415,537 @@ class UpdateSource:
         return {}
 
     # ----------------------------
+    # stage 3b: scanner integration (Wave 3)
+    # ----------------------------
+    @staticmethod
+    def _scan_cfg(name: str, default):
+        """Read a config knob defensively (tests may expose only some knobs)."""
+        try:
+            value = getattr(config, name)
+        except Exception:
+            return default
+        return default if value is None else value
+
+    def _effective_urls_limit(self) -> int:
+        """Scheduler quota: ``0`` (unlimited) when a full scan is requested.
+
+        ``open_full_speed_test=True`` means "probe every candidate", so the
+        per-channel early-stop quota is disabled.  Otherwise the configured
+        ``urls_limit`` caps how many valid URLs per channel are kept.
+        """
+        if bool(self._scan_cfg("open_full_speed_test", False)):
+            return 0
+        try:
+            return int(self._scan_cfg("urls_limit", 10) or 0)
+        except (TypeError, ValueError):
+            return 10
+
+    def _scan_db_path(self) -> str:
+        path = self._scan_cfg("scan_state_db_path", "output/data/scan_state.db")
+        path = str(path or "").strip()
+        return path or "output/data/scan_state.db"
+
+    def _create_scan_store(self):
+        """Create the durable scan state store (overridable in tests)."""
+        return ScanStateStore(
+            self._scan_db_path(),
+            clock=self.scan_clock,
+            lease_seconds=float(self._scan_cfg("scan_lease_seconds", 60.0)),
+        )
+
+    def _prepare_scan_store(self):
+        """Open the store (if persistence is enabled) and migrate legacy state."""
+        persist = bool(self._scan_cfg("open_scan_persist", True))
+        if self.scan_store is not None:
+            store = self.scan_store
+            self._scan_store_owned = False
+        else:
+            try:
+                if persist:
+                    store = self._create_scan_store()
+                else:
+                    # The scheduler needs a store even when persistence is off:
+                    # an in-memory database dies with the process.
+                    store = ScanStateStore(
+                        ":memory:",
+                        clock=self.scan_clock,
+                        lease_seconds=float(self._scan_cfg("scan_lease_seconds", 60.0)),
+                    )
+            except Exception:
+                logger.exception("Could not open the scan state store; continuing without persistence")
+                return None
+            self.scan_store = store
+            self._scan_store_owned = True
+
+        # Migrate legacy frozen.gz once; existing items are never clobbered.
+        try:
+            if persist and os.path.exists(constants.frozen_path):
+                imported = store.import_frozen(constants.frozen_path, now=self.scan_clock())
+                if imported:
+                    logger.info("Migrated %d frozen URL(s) into the scan state store", imported)
+        except Exception:
+            logger.debug("Legacy frozen state migration failed", exc_info=True)
+
+        try:
+            frozen.bind_store(store)
+        except Exception:
+            logger.debug("Could not bind the frozen adapter to the scan store", exc_info=True)
+        return store
+
+    def _close_scan_store(self):
+        store = self.scan_store
+        if store is None:
+            return
+        try:
+            frozen.unbind_store()
+        except Exception:
+            pass
+        try:
+            store.close()
+        except Exception:
+            logger.debug("Scan store close failed", exc_info=True)
+        finally:
+            self.scan_store = None
+            self._scan_store_owned = False
+
+    def _create_health_manager(self, store):
+        if self.scan_health_manager is not None:
+            return self.scan_health_manager
+        db_dir = os.path.dirname(self._scan_db_path())
+        snapshot_dir = os.path.join(db_dir, "source_snapshots") if db_dir else "source_snapshots"
+        manager = SourceHealthManager(
+            store,
+            clock=self.scan_clock,
+            base_quarantine=float(self._scan_cfg("scan_backoff_base", 60.0)),
+            max_quarantine=float(self._scan_cfg("scan_source_quarantine_seconds", 1800.0)),
+            snapshot_dir=snapshot_dir,
+            snapshot_ttl_seconds=float(self._scan_cfg("scan_source_snapshot_ttl_seconds", 1800.0)),
+        )
+        self.scan_health_manager = manager
+        return manager
+
+    def _make_prober(self):
+        """Return the URL prober used by the scheduler (overridable in tests)."""
+        if self.scan_prober is not None:
+            return self.scan_prober
+
+        default_timeout = self._scan_cfg("speed_test_timeout", 10)
+
+        async def prober(
+            url,
+            headers=None,
+            *,
+            timeout=None,
+            session=None,
+            http_semaphore=None,
+            probe_semaphore=None,
+            filter_resolution=None,
+        ):
+            if filter_resolution is None:
+                filter_resolution = bool(
+                    self._scan_cfg("open_filter_resolution", True)
+                    and check_ffmpeg_installed_status()
+                )
+            return await probe_url_structured(
+                url,
+                headers,
+                timeout=default_timeout if timeout is None else timeout,
+                session=session,
+                http_semaphore=http_semaphore,
+                probe_semaphore=probe_semaphore,
+                filter_resolution=filter_resolution,
+            )
+
+        return prober
+
+    def _create_scheduler(self, store, stop_event):
+        if self.scan_scheduler is not None:
+            return self.scan_scheduler
+        prober = self._make_prober()
+        kwargs = dict(
+            config=config,
+            clock=self.scan_clock,
+            result_callback=self._on_scan_result,
+            stop_event=stop_event,
+            urls_limit=self._effective_urls_limit(),
+        )
+        if self.scan_scheduler_factory is not None:
+            scheduler = self.scan_scheduler_factory(store, prober, **kwargs)
+        else:
+            scheduler = ScanScheduler(store, prober, **kwargs)
+        self.scan_scheduler = scheduler
+        return scheduler
+
+    def _collect_local_refs(self) -> list:
+        """Build refs for template/local/history candidates in ``channel_data``.
+
+        Mirrors the legacy speed-test candidate prep: the unmatch category is
+        not probed, duplicates are collapsed with ``process_nested_dict`` and
+        whitelist/hls origins are kept out of probing (they are re-emitted by
+        the aggregator from base data).
+        """
+        unmatch_category = t("content.unmatch_channel")
+        data: dict = {}
+        for cate, names in (self.channel_data or {}).items():
+            if cate == unmatch_category:
+                continue
+            for name, items in names.items():
+                copied = []
+                for info in items or []:
+                    if not isinstance(info, dict):
+                        continue
+                    entry = dict(info)
+                    entry.setdefault("origin", "local")
+                    entry.setdefault("ipv_type", None)
+                    entry.setdefault("host", get_url_host(entry.get("url") or ""))
+                    copied.append(entry)
+                if copied:
+                    data.setdefault(cate, {})[name] = copied
+        if not data:
+            return []
+        # Cross-channel URL dedup is deliberately left to the scheduler:
+        # ``build_units`` groups identical URLs into one probe unit with a ref
+        # per channel, so the single probe result fans out to every channel.
+        # (Legacy ``process_nested_dict`` dropped the later channel instead.)
+
+        refs = []
+        for cate, names in data.items():
+            for name, items in names.items():
+                for info in items:
+                    url = info.get("url")
+                    if not url:
+                        continue
+                    if info.get("origin") in retain_origin:
+                        continue
+                    headers = info.get("headers") or None
+                    key = unit_key(url, headers)
+                    meta = dict(info)
+                    meta["url"] = url
+                    meta["headers"] = headers
+                    meta.setdefault("host", get_url_host(url))
+                    if not meta.get("ipv_type"):
+                        meta["ipv_type"] = fast_get_ipv_type(meta.get("host"))
+                    self._scan_metadata[(cate, name, key)] = meta
+                    self._scan_channels.add((cate, name))
+                    refs.append(
+                        ChannelRef(
+                            category=cate,
+                            name=name,
+                            url=url,
+                            headers=headers,
+                            source=meta.get("origin") or None,
+                        )
+                    )
+        return refs
+
+    def _register_outcome_entries(self, scheduler, outcome) -> int:
+        """Turn one source outcome's entries into scheduler refs."""
+        entries = getattr(outcome, "entries", ()) or ()
+        refs = []
+        for entry in entries:
+            url = getattr(entry, "url", None)
+            category = getattr(entry, "category", None)
+            name = getattr(entry, "name", None)
+            if not url or not category or not name:
+                continue
+            origin = getattr(entry, "origin", None) or "subscribe"
+            if origin in retain_origin:
+                # Whitelist/hls URLs are never probed; they are served from base data.
+                continue
+            if self.blacklist and check_url_by_keywords(url, self.blacklist):
+                continue
+            headers = getattr(entry, "headers", None) or None
+            key = unit_key(url, headers)
+            host = get_url_host(url)
+            meta = {
+                "url": url,
+                "headers": headers,
+                "origin": origin,
+                "extra_info": getattr(entry, "extra_info", "") or "",
+                "host": host,
+                "ipv_type": fast_get_ipv_type(host),
+            }
+            self._scan_metadata[(category, name, key)] = meta
+            self._scan_channels.add((category, name))
+            refs.append(
+                ChannelRef(
+                    category=category,
+                    name=name,
+                    url=url,
+                    headers=headers,
+                    source=getattr(entry, "source", None) or None,
+                )
+            )
+        if not refs:
+            return 0
+        scheduler.add_refs(refs)
+        self._scan_registered += len(refs)
+        return len(refs)
+
+    def _source_mark_disabled(self, source_url, reason):
+        """Never comment a source out of ``config/subscribe.txt``.
+
+        Source failures are handled by ``SourceHealthManager`` quarantine +
+        snapshots; this callback exists only because the fetch contract takes
+        it, and it records the event for the log.
+        """
+        logger.warning("Source fetch failed (quarantined via health state): %s (%s)", source_url, reason)
+
+    def _source_skipped(self, entry):
+        source = entry.get("url") if isinstance(entry, dict) else entry
+        logger.info("Skipping quarantined subscribe source: %s", source)
+
+    async def _iter_source_outcomes(self, entries, health_manager):
+        fetcher = self.source_fetcher or stream_available_sources
+        stream = fetcher(
+            entries,
+            health_manager,
+            max_concurrency=5,
+            normalized_names={format_channel_name(n) for n in self.channel_names if n},
+            whitelist=[e["url"] for e in (self._subscribe_whitelist_entries or []) if isinstance(e, dict)],
+            channel_items=self.channel_items,
+            open_unmatch_category=bool(self._scan_cfg("open_unmatch_category", False)),
+            mark_disabled=self._source_mark_disabled,
+            on_skip=self._source_skipped,
+        )
+        if inspect.isawaitable(stream):
+            stream = await stream
+        if hasattr(stream, "__aiter__"):
+            async for outcome in stream:
+                yield outcome
+        else:
+            for outcome in stream:
+                yield outcome
+
+    def _on_scan_result(self, item, outcome):
+        """Scheduler result callback: fan one probe result out to its channels."""
+        aggregator = self.aggregator
+        if aggregator is None:
+            return
+        result = getattr(item, "result", None)
+        if not isinstance(result, dict):
+            result = {}
+        stale = bool(result.get("stale"))
+        refs = result.get("refs")
+        if not isinstance(refs, (list, tuple)) or not refs:
+            cate = result.get("cate")
+            name = result.get("name")
+            if cate and name:
+                refs = [{"category": cate, "name": name, "source": result.get("source")}]
+            else:
+                return
+
+        ok = bool(getattr(outcome, "ok", False))
+        quality_flags = tuple(getattr(outcome, "quality_flags", ()) or ())
+        error_class = getattr(outcome, "error_class", None)
+
+        for ref in refs:
+            if not isinstance(ref, dict):
+                continue
+            cate = ref.get("category") or ref.get("cate")
+            name = ref.get("name")
+            if not cate or not name:
+                continue
+            url = result.get("url") or getattr(item, "url", "") or ""
+            key = getattr(item, "unit_key", None) or unit_key(url, getattr(item, "headers", None))
+            meta = self._scan_metadata.get((cate, name, key))
+            if meta is None:
+                # Headers used at registration may differ from the stored item's.
+                meta = self._scan_metadata.get((cate, name, unit_key(url, None))) or {}
+            host = meta.get("host") or get_url_host(url)
+            merged = {**meta, **result}
+            merged["url"] = url
+            merged["host"] = host
+            merged.setdefault("origin", ref.get("source") or meta.get("origin") or "subscribe")
+            if not merged.get("ipv_type"):
+                merged["ipv_type"] = fast_get_ipv_type(host)
+            merged.setdefault("headers", meta.get("headers"))
+            merged.setdefault("extra_info", meta.get("extra_info", ""))
+            valid = (
+                ok
+                and not stale
+                and error_class is None
+                and not quality_flags
+                and is_valid_speed_result(merged)
+            )
+            try:
+                aggregator.add_item(cate, name, merged, is_valid=valid, stale=stale)
+            except Exception:
+                logger.debug("Aggregator add failed for %s / %s", cate, name, exc_info=True)
+            self._scan_results.setdefault(cate, {}).setdefault(name, []).append(merged)
+
+        self._scan_completed += 1
+        try:
+            status.set_current_item(
+                category=refs[0].get("category") or refs[0].get("cate") or "",
+                name=refs[0].get("name") or "",
+                url=result.get("url") or getattr(item, "url", "") or "",
+            )
+            self._update_scan_status()
+        except Exception:
+            pass
+
+    def _update_scan_status(self, *, final: bool = False):
+        """Publish scan progress + durable store stats to ``processing_status``."""
+        store = self.scan_store
+        stats = {}
+        if store is not None:
+            try:
+                stats = store.snapshot_stats(now=self.scan_clock()) or {}
+            except Exception:
+                stats = {}
+        if stats:
+            try:
+                status.update_scan_stats(stats)
+            except Exception:
+                pass
+        total = max(self._scan_total, int(stats.get("total") or 0))
+        completed = max(self._scan_completed, int(stats.get("done") or 0) + int(stats.get("failed") or 0))
+        if final:
+            completed = max(completed, total)
+        progress = int((completed / total) * 100) if total else 0
+        try:
+            status.set_phase(
+                "speed_testing",
+                progress=min(99, max(0, progress)) if not final else 100,
+                completed_items=completed,
+                total_items=total,
+                total_urls=total,
+                tested_urls=completed,
+            )
+        except Exception:
+            pass
+
+    async def _scan_pipeline(self, subscribe_entries: list, stop_event: asyncio.Event):
+        """Overlap source discovery with scanning through the central scheduler."""
+        store = self.scan_store
+        scheduler = self._create_scheduler(store, stop_event)
+        health_manager = self._create_health_manager(store) if store is not None else None
+
+        # Reset per-run bookkeeping.
+        self._scan_metadata = {}
+        self._scan_results = {}
+        self._scan_channels = set()
+        self._scan_registered = 0
+        self._scan_completed = 0
+        self._scan_probed = 0
+
+        local_refs = self._collect_local_refs()
+        if local_refs:
+            scheduler.add_refs(local_refs)
+        self._scan_total = len(getattr(scheduler, "units", {}) or {})
+        status.set_phase(
+            "speed_testing",
+            progress=0,
+            total_urls=self._scan_total,
+            total_items=self._scan_total,
+            completed_items=0,
+            tested_urls=0,
+        )
+        logger.info(
+            "Scanning %d local/template candidate URL(s); %d subscribe source(s) queued",
+            self._scan_total,
+            len(subscribe_entries or []),
+        )
+
+        new_refs = asyncio.Event()
+
+        async def producer():
+            if not subscribe_entries or health_manager is None:
+                return
+            try:
+                async for outcome in self._iter_source_outcomes(subscribe_entries, health_manager):
+                    try:
+                        added = self._register_outcome_entries(scheduler, outcome)
+                    except Exception:
+                        logger.debug("Registering source entries failed", exc_info=True)
+                        added = 0
+                    if added:
+                        new_refs.set()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Subscribe source streaming failed")
+
+        producer_task = asyncio.create_task(producer()) if subscribe_entries else None
+
+        async def stop_watcher():
+            await stop_event.wait()
+            try:
+                await _maybe_await(scheduler.stop("stop_event"))
+            except Exception:
+                logger.debug("Scheduler stop failed", exc_info=True)
+
+        watcher_task = asyncio.create_task(stop_watcher())
+
+        try:
+            while True:
+                report = await scheduler.run(until_idle=True)
+                self._scan_probed += int(getattr(report, "probed", 0) or 0)
+                self._scan_total = max(
+                    self._scan_total, int(getattr(report, "total_items", 0) or 0)
+                )
+                self._update_scan_status()
+                logger.debug(
+                    "Scan round: probed=%d succeeded=%d failed=%d deferred=%d cancelled=%d",
+                    getattr(report, "probed", 0),
+                    getattr(report, "succeeded", 0),
+                    getattr(report, "failed", 0),
+                    getattr(report, "deferred_cooldown", 0),
+                    getattr(report, "cancelled", 0),
+                )
+                if stop_event.is_set():
+                    break
+                if producer_task is None or producer_task.done():
+                    break
+                # Scheduler went idle before all sources arrived: wait for new
+                # refs (or the producer finishing) instead of busy-looping.
+                new_refs.clear()
+                wake_task = asyncio.create_task(new_refs.wait())
+                try:
+                    await asyncio.wait(
+                        {wake_task, producer_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if not wake_task.done():
+                        wake_task.cancel()
+                        await asyncio.gather(wake_task, return_exceptions=True)
+        finally:
+            watcher_task.cancel()
+            await asyncio.gather(watcher_task, return_exceptions=True)
+            if producer_task is not None and not producer_task.done():
+                producer_task.cancel()
+                await asyncio.gather(producer_task, return_exceptions=True)
+
+        for cate, name in sorted(self._scan_channels):
+            try:
+                self.aggregator.mark_channel_complete(cate, name)
+            except Exception:
+                pass
+
+        # Base results are flushed before the (low priority) deep-probe pass so
+        # a slow finalist never delays publishing what is already validated.
+        if self.aggregator is not None:
+            try:
+                await self.aggregator.flush_once(force=True)
+            except Exception:
+                logger.debug("Base result flush failed", exc_info=True)
+        self._update_scan_status(final=True)
+        return self._scan_results
+
+    async def _deep_probe_finalists(self):
+        """Final low-priority deep probe over the run's finalists."""
+        if not self._scan_results:
+            return
+        try:
+            await deep_probe_pass(self._scan_results, logger=logger)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("Deep probe pass failed", exc_info=True)
+
+    # ----------------------------
     # stage 4: speed test
     # ----------------------------
     async def _run_speed_test(self) -> CategoryChannelData:
@@ -464,7 +1038,12 @@ class UpdateSource:
     # ----------------------------
     # main flow
     # ----------------------------
-    async def main(self):
+    async def main(self, stop_event: asyncio.Event | None = None):
+        stop_event = stop_event if stop_event is not None else self.stop_event
+        if stop_event is None:
+            stop_event = asyncio.Event()
+        self.stop_event = stop_event
+        stopped_gracefully = False
         try:
             main_start_time = time()
 
@@ -478,6 +1057,9 @@ class UpdateSource:
                 logger.warning(t("msg.no_channel_names").format(file=config.source_file))
                 self._notify_ui_finished(main_start_time)
                 return
+
+            # ---- Durable scan state (store + legacy migration) ----
+            store = self._prepare_scan_store()
 
             # ---- Base data: template + local only (no subscribe) ----
             logger.info("Phase: merging channel sources (local / history)...")
@@ -506,6 +1088,22 @@ class UpdateSource:
             await self._start_aggregator(cache)
             logger.info("Aggregator started — partial results available via service endpoints")
 
+            # Publish previously completed results before rescanning resumes.
+            if store is not None:
+                try:
+                    merged = apply_bootstrap(
+                        self.aggregator,
+                        store,
+                        now=self.scan_clock(),
+                        stale_grace_seconds=float(
+                            self._scan_cfg("scan_stale_grace_seconds", 86400.0)
+                        ),
+                    )
+                    if merged:
+                        logger.info("Bootstrapped %d stored scan result(s) into the output", merged)
+                except Exception:
+                    logger.debug("Bootstrap of stored scan results failed", exc_info=True)
+
             # EPG fetch (no subscribe — handled per-source below)
             if config.open_method.get("epg"):
                 status.set_phase("fetching_epg")
@@ -513,19 +1111,21 @@ class UpdateSource:
                 self.tasks = []
             self._write_epg_files_if_needed()
 
-            # ---- Per-source subscribe processing (Phase 3c) ----
+            # ---- Subscribe entries (fetched/streamed into the scheduler) ----
+            subscribe_entries: list = []
+            self._subscribe_whitelist_entries = []
             if config.open_method.get("subscribe"):
                 whitelist_entries, default_entries = get_subscribe_entries(constants.subscribe_path)
                 disabled_count = count_disabled_urls(constants.subscribe_path)
 
                 seen = set()
-                subscribe_entries = []
                 for e in (whitelist_entries + default_entries):
                     url = e['url'] if isinstance(e, dict) else e
                     if url in seen:
                         continue
                     seen.add(url)
                     subscribe_entries.append(e)
+                self._subscribe_whitelist_entries = list(whitelist_entries)
 
                 logger.info(
                     t("msg.subscribe_urls_whitelist_total").format(
@@ -536,79 +1136,14 @@ class UpdateSource:
                     ),
                 )
 
-                if subscribe_entries:
-                    # Eagerly initialise the async nested-blacklist lock
-                    self.nested_blacklist_async_lock = asyncio.Lock()
-                    whitelist_urls = [e['url'] for e in whitelist_entries]
-                    normalized_name_set = {format_channel_name(n) for n in self.channel_names}
-
-                    # Collect disabled URLs across sources, batch-disable at end
-                    per_source_disabled = set()
-                    per_source_lock = Lock()
-
-                    def _mark_disabled(source_url, reason):
-                        with per_source_lock:
-                            per_source_disabled.add(source_url)
-
-                    source_sem = asyncio.Semaphore(5)
-
-                    async def _run_one_source(entry):
-                        async with source_sem:
-                            async def fetch_source(_entry):
-                                raw = await fetch_single_subscribe_async(
-                                    _entry,
-                                    normalized_names=normalized_name_set,
-                                    whitelist=whitelist_urls,
-                                    mark_disabled=_mark_disabled,
-                                )
-                                if not raw:
-                                    return {}
-                                categorized = {}
-                                for raw_name, info_list in raw.items():
-                                    for cate, ch_obj in self.channel_items.items():
-                                        if raw_name in ch_obj:
-                                            categorized.setdefault(cate, {})[raw_name] = info_list
-                                            break
-                                    else:
-                                        if config.open_unmatch_category:
-                                            cate = t("content.unmatch_channel")
-                                            categorized.setdefault(cate, {})[raw_name] = info_list
-                                return categorized
-
-                            return await process_subscribe_source(
-                                source_entry=entry,
-                                fetch_source=fetch_source,
-                                test_speed_func=test_speed,
-                                ipv6_support=self.ipv6_support,
-                                aggregator_add=self.aggregator.add_item,
-                                blacklist=self.blacklist,
-                                blacklist_cache=self.nested_blacklist_cache,
-                                blacklist_cache_lock=self.nested_blacklist_async_lock,
-                                make_nested_fetch=self._make_blacklist_fetch_async(),
-                                retain_origin=retain_origin,
-                            )
-
-                    await asyncio.gather(*[_run_one_source(e) for e in subscribe_entries])
-
-                    if per_source_disabled:
-                        counts = disable_urls_in_file(constants.subscribe_path, per_source_disabled)
-                        logger.info(
-                            t("msg.auto_disable_source_done").format(
-                                name=t("name.subscribe"),
-                                active_count=counts["active"],
-                                disabled_count=counts["disabled"],
-                            ),
-                        )
-
             # ---- Speed test / finalize ----
             try:
                 if config.open_speed_test:
                     clear_cache()
-                    await self._run_speed_test()
+                    await self._scan_pipeline(subscribe_entries, stop_event)
                 else:
-                    # test_results already populated by per-source subscribe pipelines;
-                    # push remaining template+local items through the aggregator
-                    # so they appear in the output even without speed test data.
+                    # No probing: push template/local items straight through so
+                    # they appear in the output even without speed test data.
                     for cate, channels in self.channel_data.items():
                         for name, info_list in channels.items():
                             for info in info_list:
@@ -616,6 +1151,8 @@ class UpdateSource:
                     self.aggregator.is_last = True
 
             finally:
+                if stop_event.is_set():
+                    stopped_gracefully = True
                 logger.info("Phase: finalizing (saving cache/frozen state)")
                 status.set_phase("finalizing", progress=95)
                 if self.aggregator:
@@ -623,20 +1160,34 @@ class UpdateSource:
                         await self.aggregator.flush_once(force=True)
                     except Exception:
                         logger.debug("final re-sort flush failed", exc_info=True)
+                # Low-priority deep probe runs only after base results have
+                # already been written, so it can never delay them.
+                if config.open_speed_test and not stopped_gracefully:
+                    await self._deep_probe_finalists()
+                    if self.aggregator:
+                        try:
+                            await self.aggregator.flush_once(force=True)
+                        except Exception:
+                            logger.debug("post deep-probe flush failed", exc_info=True)
                 final_result = await self._stop_aggregator()
                 if config.open_history:
                     self._save_cache(final_result)
                     frozen.save(constants.frozen_path)
                     logger.debug("Cache and frozen state saved")
+                self._close_scan_store()
 
             total_elapsed = time() - main_start_time
-            logger.info(
-                t("msg.update_completed").format(
-                    time=format_interval(total_elapsed),
-                    service_tip="",
-                ),
-            )
-            status.set_complete()
+            if stopped_gracefully:
+                logger.warning("Update pipeline stopped early after %.1fs (state checkpointed)", total_elapsed)
+                status.set_phase("complete", progress=100)
+            else:
+                logger.info(
+                    t("msg.update_completed").format(
+                        time=format_interval(total_elapsed),
+                        service_tip="",
+                    ),
+                )
+                status.set_complete()
             logger.info(
                 "Update pipeline finished in %.1fs — total urls tested: %d",
                 total_elapsed,
@@ -646,15 +1197,17 @@ class UpdateSource:
 
         except asyncio.exceptions.CancelledError:
             logger.warning(t("msg.update_cancelled"))
+            self._close_scan_store()
             status.set_error("update cancelled")
         except Exception:
             logger.exception("Update pipeline crashed with unhandled exception")
+            self._close_scan_store()
             status.set_error("unhandled pipeline exception")
 
     # ----------------------------
     # lifecycle control
     # ----------------------------
-    async def start(self, callback=None):
+    async def start(self, callback=None, stop_event: asyncio.Event | None = None):
         def default_callback(*args, **kwargs):
             pass
 
@@ -679,12 +1232,15 @@ class UpdateSource:
         self.ipv6_support = config.ipv6_support or check_ipv6_support()
         logger.debug("IPv6 support: %s", self.ipv6_support)
 
+        if stop_event is not None:
+            self.stop_event = stop_event
+
         if not os.getenv("GITHUB_ACTIONS") and (config.update_interval or config.update_times):
             logger.info("Starting scheduler (interval=%s, times=%s)", config.update_interval, config.update_times)
-            await self.scheduler(asyncio.Event())
+            await self.scheduler(stop_event or asyncio.Event())
         elif config.update_startup:
             logger.info("Starting one-shot update pipeline")
-            await self.main()
+            await self.main(stop_event)
 
     def stop(self):
         for task in self.tasks:
@@ -709,7 +1265,9 @@ class UpdateSource:
             if config.update_startup:
                 logger.info("Running initial update on startup")
                 status.reset()
-                await self.main()
+                await self.main(stop_event)
+                if stop_event.is_set():
+                    return
 
             while not stop_event.is_set():
                 self.now = datetime.datetime.now(tz)
@@ -736,7 +1294,9 @@ class UpdateSource:
                         self.now = datetime.datetime.now(tz)
                         logger.info("Scheduled time reached — starting update")
                         status.reset()
-                        await self.main()
+                        await self.main(stop_event)
+                        if stop_event.is_set():
+                            break
                 else:
                     next_time = self.now + datetime.timedelta(hours=config.update_interval)
                     logger.info(t("msg.schedule_update_time").format(time=next_time.strftime("%Y-%m-%d %H:%M:%S")))
@@ -748,7 +1308,9 @@ class UpdateSource:
                         self.now = datetime.datetime.now(tz)
                         logger.info("Interval reached — starting update")
                         status.reset()
-                        await self.main()
+                        await self.main(stop_event)
+                        if stop_event.is_set():
+                            break
 
         except asyncio.CancelledError:
             logger.warning(t("msg.schedule_cancelled"))
@@ -764,7 +1326,21 @@ if __name__ == "__main__":
     if not config.open_update:
         logger.warning(t("msg.update_disabled"))
     else:
+        from utils.scan.lifecycle import run_with_graceful_shutdown
+
+        def _run(loop):
+            update_source = UpdateSource()
+
+            async def _main(controller):
+                # A SIGTERM/SIGINT sets the controller's stop event; the
+                # pipeline releases leases, checkpoints and returns cleanly.
+                return await update_source.start(stop_event=controller.stop_event)
+
+            loop.run_until_complete(run_with_graceful_shutdown(_main))
+
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        update_source = UpdateSource()
-        loop.run_until_complete(update_source.start())
+        try:
+            _run(loop)
+        finally:
+            loop.close()
