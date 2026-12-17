@@ -51,8 +51,56 @@ from utils.scan.contracts import (
     ScopeHealth,
     SourceHealth,
 )
+from utils.scan.priority import normalize_url, unit_key
 
 SCHEMA_VERSION = "1"
+
+
+class UnsupportedSchemaError(RuntimeError):
+    """Raised when a database was written by a newer store schema version."""
+
+
+# Column definitions used to bring an older valid database up to date in
+# place (``ALTER TABLE ... ADD COLUMN``).  Primary-key columns are omitted
+# because they always exist on a table that predates the migration; SQLite
+# cannot add a PRIMARY KEY column with ALTER TABLE.
+_ITEM_MIGRATION_COLUMNS = (
+    ("headers_json", "TEXT"),
+    ("host", "TEXT"),
+    ("source", "TEXT"),
+    ("state", "TEXT NOT NULL DEFAULT 'pending'"),
+    ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+    ("failures", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_error_class", "TEXT"),
+    ("next_retry_at", "REAL"),
+    ("lease_owner", "TEXT"),
+    ("lease_expires_at", "REAL"),
+    ("leased_from_state", "TEXT"),
+    ("result_json", "TEXT"),
+    ("result_at", "REAL"),
+    ("created_at", "REAL NOT NULL DEFAULT 0"),
+    ("updated_at", "REAL NOT NULL DEFAULT 0"),
+)
+
+_SCOPE_MIGRATION_COLUMNS = (
+    ("state", "TEXT NOT NULL DEFAULT 'closed'"),
+    ("failures", "INTEGER NOT NULL DEFAULT 0"),
+    ("open_until", "REAL"),
+    ("last_error_class", "TEXT"),
+    ("half_open_owner", "TEXT"),
+    ("half_open_until", "REAL"),
+    ("updated_at", "REAL NOT NULL DEFAULT 0"),
+)
+
+_SOURCE_MIGRATION_COLUMNS = (
+    ("state", "TEXT NOT NULL DEFAULT 'active'"),
+    ("failures", "INTEGER NOT NULL DEFAULT 0"),
+    ("quarantined_until", "REAL"),
+    ("last_error_class", "TEXT"),
+    ("yield_success", "INTEGER NOT NULL DEFAULT 0"),
+    ("yield_total", "INTEGER NOT NULL DEFAULT 0"),
+    ("updated_at", "REAL NOT NULL DEFAULT 0"),
+)
 
 _ITEM_STATES = (ITEM_PENDING, ITEM_LEASED, ITEM_DONE, ITEM_FAILED)
 
@@ -77,14 +125,6 @@ _SCHEMA = (
         created_at REAL NOT NULL DEFAULT 0,
         updated_at REAL NOT NULL DEFAULT 0
     )
-    """,
-    """
-    CREATE INDEX IF NOT EXISTS idx_scan_items_due
-        ON scan_items (state, next_retry_at)
-    """,
-    """
-    CREATE INDEX IF NOT EXISTS idx_scan_items_lease
-        ON scan_items (state, lease_expires_at)
     """,
     """
     CREATE TABLE IF NOT EXISTS scope_health (
@@ -126,6 +166,17 @@ _SCHEMA = (
         key TEXT PRIMARY KEY,
         value TEXT
     )
+    """,
+)
+
+_INDEXES = (
+    """
+    CREATE INDEX IF NOT EXISTS idx_scan_items_due
+        ON scan_items (state, next_retry_at)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_scan_items_lease
+        ON scan_items (state, lease_expires_at)
     """,
 )
 
@@ -211,8 +262,30 @@ class ScanStateStore:
         try:
             self._open_and_init()
         except sqlite3.DatabaseError:
+            if not self._database_is_corrupt():
+                # A schema problem on a valid database is a bug/unsupported
+                # layout, not corruption: never quarantine valid data.
+                raise
             self._quarantine_corrupt()
             self._open_and_init()
+
+    def _database_is_corrupt(self) -> bool:
+        """Best-effort integrity check used to distinguish corruption from a
+        schema/operational error on a valid database."""
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=1.0)
+        except sqlite3.Error:
+            return True
+        try:
+            row = conn.execute("PRAGMA quick_check").fetchone()
+            return row is None or str(row[0]).strip().lower() != "ok"
+        except sqlite3.DatabaseError:
+            return True
+        finally:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -235,14 +308,7 @@ class ScanStateStore:
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("BEGIN IMMEDIATE")
             try:
-                for statement in _SCHEMA:
-                    conn.execute(statement)
-                conn.execute(
-                    "INSERT INTO meta (key, value) VALUES ('schema_version', ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
-                    "WHERE meta.value IS NOT excluded.value",
-                    (SCHEMA_VERSION,),
-                )
+                self._migrate_or_create(conn)
             except BaseException:
                 try:
                     conn.execute("ROLLBACK")
@@ -257,10 +323,80 @@ class ScanStateStore:
         self._conn = conn
         self._tx_depth = 0
 
+    @staticmethod
+    def _existing_tables(conn: sqlite3.Connection) -> set[str]:
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    @staticmethod
+    def _existing_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+        return {str(row[1]) for row in rows}
+
+    def _migrate_or_create(self, conn: sqlite3.Connection) -> None:
+        """Create a fresh schema, migrate an older one, or reject a newer one.
+
+        * A newer ``schema_version`` raises :class:`UnsupportedSchemaError`
+          without touching (or quarantining) the database.
+        * A fresh database (no tables) gets the current schema.
+        * An older valid database keeps its rows and has missing tables /
+          columns added in place before indexes are created.
+        """
+        tables = self._existing_tables(conn)
+        if "meta" in tables:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'schema_version'"
+            ).fetchone()
+            if row is not None and row[0] is not None:
+                try:
+                    existing_version = int(str(row[0]).strip())
+                except (TypeError, ValueError):
+                    existing_version = None
+                if existing_version is not None:
+                    try:
+                        current_version = int(SCHEMA_VERSION)
+                    except ValueError:  # pragma: no cover - constant
+                        current_version = 1
+                    if existing_version > current_version:
+                        raise UnsupportedSchemaError(
+                            f"scan state database {self.db_path!r} has schema_version "
+                            f"{existing_version}, newer than supported {current_version}"
+                        )
+
+        # Create any missing tables, add columns an older version of an
+        # existing table was missing, then create indexes (which depend on the
+        # migrated columns existing).
+        for statement in _SCHEMA:
+            conn.execute(statement)
+        self._add_missing_columns(conn, "scan_items", _ITEM_MIGRATION_COLUMNS)
+        self._add_missing_columns(conn, "scope_health", _SCOPE_MIGRATION_COLUMNS)
+        self._add_missing_columns(conn, "sources", _SOURCE_MIGRATION_COLUMNS)
+        for statement in _INDEXES:
+            conn.execute(statement)
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('schema_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+            "WHERE meta.value IS NOT excluded.value",
+            (SCHEMA_VERSION,),
+        )
+
+    def _add_missing_columns(
+        self, conn: sqlite3.Connection, table: str, columns: tuple[tuple[str, str], ...]
+    ) -> None:
+        if table not in self._existing_tables(conn):
+            return
+        present = self._existing_columns(conn, table)
+        for name, definition in columns:
+            if name in present:
+                continue
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
     def _quarantine_corrupt(self) -> None:
         """Move a corrupt DB (and its -wal/-shm siblings) out of the way."""
         self.close()
-        suffix = f".corrupt.{int(time.time() * 1000)}"
+        suffix = f".corrupt.{int(self._clock() * 1000)}"
         target = self.db_path + suffix
         counter = 0
         while os.path.exists(target):
@@ -1165,6 +1301,13 @@ class ScanStateStore:
                 if last_bad > at:
                     last_bad = at
 
+                # Normalize the legacy raw URL key the same way the scheduler
+                # builds ScanUnits so imported failures match future probes.
+                normalized = normalize_url(url)
+                if not normalized:
+                    continue
+                computed_key = unit_key(url)
+
                 cursor = conn.execute(
                     """
                     INSERT OR IGNORE INTO scan_items
@@ -1176,8 +1319,8 @@ class ScanStateStore:
                             NULL, NULL, ?, ?)
                     """,
                     (
-                        url,
-                        url,
+                        computed_key,
+                        normalized,
                         ITEM_FAILED,
                         bad_count,
                         "unknown",
@@ -1284,4 +1427,4 @@ class ScanStateStore:
             return int(items.rowcount or 0) + int(scopes.rowcount or 0)
 
 
-__all__ = ["ScanStateStore", "SCHEMA_VERSION"]
+__all__ = ["ScanStateStore", "SCHEMA_VERSION", "UnsupportedSchemaError"]

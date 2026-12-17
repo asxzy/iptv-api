@@ -17,6 +17,7 @@ import pickle
 import pathlib
 import sqlite3
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -933,3 +934,239 @@ def test_meta_helpers_roundtrip(store):
     store.meta_set("last_run", "42")
     assert store.meta_get("last_run") == "42"
     assert store.meta_get("missing") is None
+
+
+# ---------------------------------------------------------------------------
+# Schema migration / version guard
+# ---------------------------------------------------------------------------
+
+def _create_old_schema_db(db_path, *, with_meta_version: str | None = None) -> None:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "CREATE TABLE scan_items (unit_key TEXT PRIMARY KEY, url TEXT NOT NULL)"
+        )
+        if with_meta_version is not None:
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
+                (with_meta_version,),
+            )
+        conn.execute(
+            "INSERT INTO scan_items (unit_key, url) VALUES (?, ?)",
+            ("http://old.example/a", "http://old.example/a"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("with_meta_version", [None, "0"])
+def test_old_schema_db_is_migrated_in_place_not_quarantined(
+    tmp_path, clock, with_meta_version
+):
+    db_path = tmp_path / "state.db"
+    _create_old_schema_db(db_path, with_meta_version=with_meta_version)
+
+    st = ScanStateStore(str(db_path), clock=clock)
+    try:
+        assert st.recovered_from_corrupt is False
+        assert st.quarantined_path is None
+        assert st.schema_version == "1"
+        item = st.get_item("http://old.example/a")
+        assert item is not None
+        assert item.url == "http://old.example/a"
+        assert item.state == ITEM_PENDING
+        assert item.attempts == 0
+        assert item.failures == 0
+        assert item.lease_owner is None
+        # Claiming works on the migrated row (all columns exist).
+        claimed = st.claim_due("w", now=clock(), limit=5)
+        assert [c.unit_key for c in claimed] == ["http://old.example/a"]
+        assert claimed[0].state == ITEM_LEASED
+        # No quarantine files were created next to the DB.
+        assert not [p for p in tmp_path.iterdir() if ".corrupt." in p.name]
+    finally:
+        st.close()
+
+
+def test_old_schema_db_missing_scope_and_source_tables_migrates(tmp_path, clock):
+    db_path = tmp_path / "state.db"
+    _create_old_schema_db(db_path)
+    st = ScanStateStore(str(db_path), clock=clock)
+    try:
+        assert _tables(db_path) >= {
+            "scan_items",
+            "scope_health",
+            "half_open_slots",
+            "sources",
+            "meta",
+        }
+        st.record_source_success("src")
+        st.open_circuit("host", "h", open_until=clock() + 10)
+        assert st.get_source("src") is not None
+        assert st.get_scope_health("host", "h").state == CIRCUIT_OPEN
+    finally:
+        st.close()
+
+
+def test_newer_schema_version_is_rejected_without_quarantine(tmp_path, clock):
+    db_path = tmp_path / "state.db"
+    st = ScanStateStore(str(db_path), clock=clock)
+    try:
+        st.meta_set("schema_version", "99")
+    finally:
+        st.close()
+
+    with pytest.raises((RuntimeError, ValueError)) as excinfo:
+        ScanStateStore(str(db_path), clock=clock)
+    assert "99" in str(excinfo.value)
+    # The newer DB is untouched, no corrupt copy exists, version not downgraded.
+    assert not [p for p in tmp_path.iterdir() if ".corrupt." in p.name]
+    conn = sqlite3.connect(str(db_path))
+    try:
+        version = conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()[0]
+        assert version == "99"
+    finally:
+        conn.close()
+
+
+def test_corrupt_quarantine_suffix_uses_injected_clock(tmp_path, clock):
+    db_path = tmp_path / "state.db"
+    db_path.write_bytes(b"not a sqlite file at all")
+    st = ScanStateStore(str(db_path), clock=clock)
+    try:
+        assert st.recovered_from_corrupt is True
+        assert st.quarantined_path == f"{db_path}.corrupt.{int(clock() * 1000)}"
+    finally:
+        st.close()
+
+
+# ---------------------------------------------------------------------------
+# import_frozen key normalization
+# ---------------------------------------------------------------------------
+
+def _write_frozen(path, payload) -> str:
+    with gzip.open(str(path), "wb") as fh:
+        pickle.dump(payload, fh)
+    return str(path)
+
+
+def test_import_frozen_normalizes_legacy_keys_to_scheduler_unit_key(tmp_path, clock):
+    from utils.scan.priority import unit_key
+
+    store = ScanStateStore(str(tmp_path / "state.db"), clock=clock)
+    try:
+        now = clock()
+        path = _write_frozen(
+            tmp_path / "frozen.gz",
+            {
+                "HTTP://Host.Example:80/a#frag": {
+                    "bad_count": 2,
+                    "frozen_until": now + 500,
+                    "last_bad": now - 10,
+                },
+                # Collides with the row above after normalization: first wins.
+                "http://host.example:80/a": {
+                    "bad_count": 9,
+                    "frozen_until": now + 900,
+                    "last_bad": now - 5,
+                },
+            },
+        )
+        assert store.import_frozen(path) == 1
+        key = unit_key("http://host.example:80/a#frag")
+        item = store.get_item(key)
+        assert item is not None
+        assert item.url == "http://host.example/a"
+        assert item.state == ITEM_FAILED
+        assert item.failures == 2
+        assert item.next_retry_at == now + 500
+        assert len(store.list_items()) == 1
+        # Legacy raw key is not inserted.
+        assert store.get_item("HTTP://Host.Example:80/a#frag") is None
+    finally:
+        store.close()
+
+
+def test_import_frozen_reimport_and_non_normalized_header_unit(tmp_path, clock):
+    from utils.scan.priority import unit_key
+
+    store = ScanStateStore(str(tmp_path / "state.db"), clock=clock)
+    try:
+        now = clock()
+        # Scheduler already created a pending unit for the normalized URL.
+        norm = "http://host.example/a"
+        store.upsert_item(ScanItem(unit_key=unit_key(norm), url=norm))
+        path = _write_frozen(
+            tmp_path / "frozen.gz",
+            {"HTTP://Host.Example:80/a#x": {"bad_count": 1, "frozen_until": now + 60}},
+        )
+        assert store.import_frozen(path) == 0
+        item = store.get_item(unit_key(norm))
+        assert item.state == ITEM_PENDING
+        assert item.failures == 0
+    finally:
+        store.close()
+
+
+def test_import_frozen_scheduler_add_refs_respects_imported_cooldown(tmp_path, clock):
+    """A legacy frozen key must match the scheduler's unit_key and back off."""
+    import asyncio as _asyncio
+
+    from utils.scan.contracts import ProbeOutcome
+    from utils.scan.priority import ChannelRef, unit_key
+    from utils.scan.scheduler import ScanScheduler
+
+    store = ScanStateStore(str(tmp_path / "state.db"), clock=clock, lease_seconds=30.0)
+    try:
+        now = clock()
+        path = _write_frozen(
+            tmp_path / "frozen.gz",
+            {
+                "HTTP://Host.Example:80/a#frag": {
+                    "bad_count": 2,
+                    "frozen_until": now + 500,
+                    "last_bad": now - 10,
+                }
+            },
+        )
+        assert store.import_frozen(path, now=now) == 1
+        key = unit_key("http://host.example:80/a#frag")
+        assert store.get_item(key).state == ITEM_FAILED
+
+        calls: list[str] = []
+
+        async def prober(url, headers=None, **kwargs):
+            calls.append(url)
+            return ProbeOutcome(url=url, ok=True, result={"speed": 1.0})
+
+        scheduler = ScanScheduler(
+            store,
+            prober,
+            config=SimpleNamespace(
+                urls_limit=10,
+                speed_test_timeout=5,
+                speed_test_limit=2,
+                scan_max_concurrency=2,
+                scan_lease_seconds=30.0,
+                scan_heartbeat_seconds=15.0,
+                scan_ttl_seconds=0.0,
+                scan_stale_grace_seconds=86400.0,
+                scan_host_promote_after=2,
+                scan_ip_promote_after=3,
+                scan_half_open_limit=1,
+            ),
+            clock=clock,
+        )
+        scheduler.add_refs(
+            [ChannelRef(category="news", name="A", url="HTTP://Host.Example:80/a#frag")]
+        )
+        report = _asyncio.run(scheduler.run())
+        assert calls == [], "imported failure cooldown must prevent an immediate probe"
+        assert report.probed == 0
+        assert len(store.list_items()) == 1
+    finally:
+        store.close()
