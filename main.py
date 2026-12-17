@@ -557,7 +557,7 @@ class UpdateSource:
         manager = SourceHealthManager(
             store,
             clock=self.scan_clock,
-            base_quarantine=float(self._scan_cfg("scan_backoff_base", 60.0)),
+            base_quarantine=float(self._scan_cfg("scan_backoff_base", 0.0)),
             max_quarantine=float(self._scan_cfg("scan_source_quarantine_seconds", 1800.0)),
             snapshot_dir=snapshot_dir,
             snapshot_ttl_seconds=float(self._scan_cfg("scan_source_snapshot_ttl_seconds", 1800.0)),
