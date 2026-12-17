@@ -348,8 +348,6 @@ def backoff_delay(
     policy = POLICY_TABLE[ec if ec is not None else ErrorClass.UNKNOWN]
     if ec is not None and (ec in QUALITY_ERRORS or ec in LOCAL_ERRORS):
         return 0.0
-    if is_quality_error(error_class) or is_local_error(error_class):
-        return 0.0
     if policy.max_backoff <= 0.0:
         return 0.0
 
