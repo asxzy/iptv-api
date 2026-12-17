@@ -53,6 +53,7 @@ from utils.tools import (
     get_subscribe_entries,
     count_disabled_urls,
     disable_urls_in_file,
+    reenable_expired_disabled_urls,
 )
 from utils.types import CategoryChannelData
 from utils.whitelist import load_whitelist_maps
@@ -515,6 +516,15 @@ class UpdateSource:
 
             # ---- Per-source subscribe processing (Phase 3c) ----
             if config.open_method.get("subscribe"):
+                # Auto-recover sources knocked out by an earlier transient failure:
+                # re-enable any auto-disabled source past its cooldown so it is
+                # fetched/tested again this run.
+                reenabled = reenable_expired_disabled_urls(
+                    constants.subscribe_path, constants.subscribe_disable_cooldown_hours
+                )
+                if reenabled:
+                    logger.info("Re-enabled %d auto-disabled subscribe source(s) for retest", reenabled)
+
                 whitelist_entries, default_entries = get_subscribe_entries(constants.subscribe_path)
                 disabled_count = count_disabled_urls(constants.subscribe_path)
 

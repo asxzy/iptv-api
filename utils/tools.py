@@ -1448,9 +1448,32 @@ def get_subscribe_entries(path: str = "config/subscribe.txt") -> tuple[list, lis
     return inside, outside
 
 
+# Auto-disabled subscribe sources are commented with a timestamp marker so they
+# can be told apart from the user's own comments and auto-recovered after a
+# cooldown (see reenable_expired_disabled_urls). Format:
+#   # auto-disabled@2026-07-14T12:00:00 https://source
+_AUTO_DISABLED_MARKER = "auto-disabled@"
+_AUTO_DISABLED_RE = re.compile(
+    r"^auto-disabled@(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\s+(?P<rest>.+?)\s*$"
+)
+_AUTO_DISABLED_TS_FMT = "%Y-%m-%dT%H:%M:%S"
+
+
+def _parse_auto_disabled(commented: str):
+    """Return (timestamp_str, url) if `commented` is an auto-disabled marker, else None."""
+    m = _AUTO_DISABLED_RE.match(commented)
+    if not m:
+        return None
+    url_match = constants.url_pattern.search(m.group("rest"))
+    if not url_match:
+        return None
+    return m.group("ts"), url_match.group("url").strip()
+
+
 def count_disabled_urls(path: str) -> int:
     """
-    Count disabled url lines in the config file.
+    Count disabled url lines in the config file (auto-disabled markers + plain
+    commented urls).
     """
     real_path = get_real_path(resource_path(path))
     if not os.path.exists(real_path):
@@ -1463,16 +1486,68 @@ def count_disabled_urls(path: str) -> int:
             if not line.startswith("#"):
                 continue
             commented = line.lstrip("#").strip()
-            if commented and constants.url_pattern.match(commented):
+            if _parse_auto_disabled(commented) or (commented and constants.url_pattern.match(commented)):
                 disabled_count += 1
     return disabled_count
 
 
-def disable_urls_in_file(path: str, urls: Iterable[str]) -> dict[str, int]:
+def reenable_expired_disabled_urls(path: str, cooldown_hours: float, now=None) -> int:
+    """Uncomment auto-disabled subscribe sources whose cooldown has elapsed so they
+    get re-fetched/re-tested. Only lines carrying the auto-disabled marker are
+    touched — the user's own comments are left exactly as-is. Returns the count
+    re-enabled.
+
+    This is what makes source disabling recoverable: a source knocked out by a
+    transient fetch failure comes back on its own after `cooldown_hours`.
+    """
+    real_path = get_real_path(resource_path(path))
+    if not os.path.exists(real_path):
+        return 0
+    now = now or datetime.datetime.now()
+
+    with open(real_path, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+    newline = "\r\n" if any(line.endswith("\r\n") for line in lines) else "\n"
+
+    reenabled = 0
+    out = []
+    changed = False
+    for raw in lines:
+        body = raw.rstrip("\r\n")
+        stripped = body.strip()
+        if stripped.startswith("#"):
+            parsed = _parse_auto_disabled(stripped.lstrip("#").strip())
+            if parsed:
+                ts_str, url = parsed
+                try:
+                    ts = datetime.datetime.strptime(ts_str, _AUTO_DISABLED_TS_FMT)
+                except ValueError:
+                    ts = None
+                if ts is not None and (now - ts).total_seconds() >= cooldown_hours * 3600:
+                    indent = body[: len(body) - len(body.lstrip())]
+                    out.append(f"{indent}{url}")
+                    reenabled += 1
+                    changed = True
+                    continue
+        out.append(body)
+
+    if changed:
+        new_content = newline.join(out)
+        if lines and lines[-1].endswith(("\n", "\r")):
+            new_content += newline
+        with open(real_path, "w", encoding="utf-8") as f:
+            f.write(new_content)
+    return reenabled
+
+
+def disable_urls_in_file(path: str, urls: Iterable[str], now=None) -> dict[str, int]:
     """
     Comment out matching url lines in the config file and return counts.
     Returns: {"disabled": <disabled_count>, "active": <active_count>}
     Disabled urls are moved after active urls within the same section, separated by one blank line.
+    Each disabled url is written with an `auto-disabled@<timestamp>` marker so it can be
+    auto-recovered later (see reenable_expired_disabled_urls); already-marked urls keep their
+    original timestamp unless they are being disabled again this run.
     """
     target_urls = {url.strip() for url in urls if url and str(url).strip()}
     if not target_urls:
@@ -1482,6 +1557,8 @@ def disable_urls_in_file(path: str, urls: Iterable[str]) -> dict[str, int]:
     if not os.path.exists(real_path):
         return {"disabled": 0, "active": 0}
 
+    now = now or datetime.datetime.now()
+    now_stamp = now.strftime(_AUTO_DISABLED_TS_FMT)
     header_re = re.compile(r"^\s*\[.*]\s*$")
 
     try:
@@ -1512,14 +1589,19 @@ def disable_urls_in_file(path: str, urls: Iterable[str]) -> dict[str, int]:
 
             if stripped.startswith("#"):
                 commented = stripped.lstrip("#").strip()
+                parsed = _parse_auto_disabled(commented)
+                if parsed:
+                    # An existing auto-disabled marker: keep it disabled, preserving
+                    # its original timestamp unless we're disabling it again now.
+                    prev_ts, url = parsed
+                    stamp = now_stamp if url in target_urls else prev_ts
+                    current["disabled"].append((indent, url, stamp))
+                    disabled_count += 1
+                    continue
                 match = constants.url_pattern.search(commented)
-                if match:
-                    url = match.group("url").strip()
-                    if url in target_urls:
-                        current["disabled"].append((indent, url))
-                        disabled_count += 1
-                    else:
-                        current["misc"].append(raw.rstrip("\r\n"))
+                if match and match.group("url").strip() in target_urls:
+                    current["disabled"].append((indent, match.group("url").strip(), now_stamp))
+                    disabled_count += 1
                 else:
                     current["misc"].append(raw.rstrip("\r\n"))
                 continue
@@ -1528,7 +1610,7 @@ def disable_urls_in_file(path: str, urls: Iterable[str]) -> dict[str, int]:
             if match:
                 url = match.group("url").strip()
                 if url in target_urls:
-                    current["disabled"].append((indent, url))
+                    current["disabled"].append((indent, url, now_stamp))
                     disabled_count += 1
                 else:
                     current["active"].append(raw.rstrip("\r\n"))
@@ -1552,7 +1634,10 @@ def disable_urls_in_file(path: str, urls: Iterable[str]) -> dict[str, int]:
                 if section_lines[-1] != "":
                     section_lines.append("")
 
-            section_lines.extend(f"{indent}# {url}" for indent, url in section["disabled"])
+            section_lines.extend(
+                f"{indent}# {_AUTO_DISABLED_MARKER}{stamp} {url}"
+                for indent, url, stamp in section["disabled"]
+            )
 
             cleaned_lines = []
             prev_blank = False

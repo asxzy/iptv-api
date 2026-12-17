@@ -698,8 +698,10 @@ def _fetch_single_subscribe_sync(
                                 channels[name].append(value)
                         else:
                             channels[name] = [value]
-            if not channels and not disable_reason:
-                disable_reason = t("msg.auto_disable_no_match")
+            # NOTE: a source that returns valid content but matches none of the
+            # current template's channels is NOT unhealthy — matching is relative
+            # to source_file, which changes. Disabling on no-match permanently
+            # culled good sources whenever the template shrank, so it is gone.
     except Exception as e:
         logger.error(t("msg.error_name_info").format(name=subscribe_url, info=e))
         if not disable_reason:

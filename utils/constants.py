@@ -27,6 +27,10 @@ proxy_ad_filter_path = os.path.join(config_dir, "proxy_ad_filter.txt")
 
 subscribe_path = os.path.join(config_dir, "subscribe.txt")
 
+# ponytail: hours an auto-disabled subscribe source stays skipped before being
+# re-enabled and re-tested. Hardcoded; promote to config.ini if users need to tune.
+subscribe_disable_cooldown_hours = 24
+
 epg_result_path = os.path.join(output_dir, "epg/epg.xml")
 
 epg_gz_result_path = os.path.join(output_dir, "epg/epg.gz")
