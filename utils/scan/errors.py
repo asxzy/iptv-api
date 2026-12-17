@@ -94,8 +94,15 @@ def parse_retry_after(value: str | None, *, now: float | None = None) -> float |
     if parsed.tzinfo is None:
         # HTTP-dates are always GMT; treat naive results as UTC.
         parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        parsed_ts = parsed.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
     reference = time.time() if now is None else now
-    delta = parsed.timestamp() - reference
+    try:
+        delta = parsed_ts - reference
+    except TypeError:
+        return None
     if not math.isfinite(delta):
         return None
     return max(0.0, float(delta))

@@ -222,6 +222,68 @@ async def test_rate_limit_without_retry_after_leaves_it_none():
     assert outcome.retry_after is None
 
 
+@pytest.mark.asyncio
+async def test_rate_limit_retry_after_http_date_uses_injected_now():
+    fixed_now = 1_800_000_000.0
+    when = datetime.fromtimestamp(fixed_now + 60, tz=timezone.utc)
+    session = FakeSession(default=FakeResponse(
+        status=429, headers={"Retry-After": format_datetime(when, usegmt=True)}
+    ))
+    outcome = await probe(session, now=fixed_now)
+    assert outcome.error_class is ErrorClass.HTTP_RATE_LIMIT
+    assert outcome.retry_after == pytest.approx(60.0)
+
+    # Callable clock variant.
+    outcome2 = await probe(session, now=lambda: fixed_now)
+    assert outcome2.retry_after == pytest.approx(60.0)
+
+    # A past date clamps to 0.0.
+    past = datetime.fromtimestamp(fixed_now - 120, tz=timezone.utc)
+    session_past = FakeSession(default=FakeResponse(
+        status=429, headers={"Retry-After": format_datetime(past, usegmt=True)}
+    ))
+    outcome3 = await probe(session_past, now=fixed_now)
+    assert outcome3.retry_after == 0.0
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_retry_after_extreme_year_does_not_raise():
+    session = FakeSession(default=FakeResponse(
+        status=429,
+        headers={"Retry-After": "Mon, 01 Jan 999999 00:00:00 GMT"},
+    ))
+    outcome = await probe(session, now=1_800_000_000.0)
+    assert outcome.error_class is ErrorClass.HTTP_RATE_LIMIT
+    assert outcome.retry_after is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["-5", "inf", "-inf", "nan", "1e999", "-1"])
+async def test_rate_limit_rejects_non_finite_or_negative_retry_after(value):
+    session = FakeSession(default=FakeResponse(
+        status=429, headers={"Retry-After": value}
+    ))
+    outcome = await probe(session)
+    assert outcome.error_class is ErrorClass.HTTP_RATE_LIMIT
+    assert outcome.retry_after is None
+
+
+def test_parse_retry_after_contract_and_edges():
+    from utils.scan.errors import parse_retry_after
+
+    now = 1_800_000_000.0
+    assert parse_retry_after("-5", now=now) is None
+    assert parse_retry_after("inf", now=now) is None
+    assert parse_retry_after("-inf", now=now) is None
+    assert parse_retry_after("nan", now=now) is None
+    assert parse_retry_after("not-a-date", now=now) is None
+    assert parse_retry_after("0", now=now) == 0.0
+    future = datetime.fromtimestamp(now + 60, tz=timezone.utc)
+    assert parse_retry_after(format_datetime(future, usegmt=True), now=now) == pytest.approx(60.0)
+    # Extreme HTTP-date must not raise.
+    assert parse_retry_after("Mon, 01 Jan 999999 00:00:00 GMT", now=now) is None
+
+
 # ---------------------------------------------------------------------------
 # 2. Redirects
 # ---------------------------------------------------------------------------

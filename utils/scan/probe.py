@@ -30,9 +30,7 @@ import errno
 import socket
 import ssl
 import time
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
@@ -41,6 +39,7 @@ import m3u8
 import utils.speed as speed
 from utils.config import config
 from utils.ffmpeg import probe_url
+from utils.scan import errors as _errors
 from utils.scan.contracts import ErrorClass, ProbeOutcome
 from utils.tools import get_resolution_value
 
@@ -89,26 +88,9 @@ def _is_valid_http_url(url: str) -> bool:
     return parts.scheme.lower() in ("http", "https") and bool(parts.netloc)
 
 
-def _parse_retry_after(value: Any) -> float | None:
-    """Parse a Retry-After value: delta-seconds or an HTTP date -> seconds."""
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    try:
-        return max(0.0, float(text))
-    except (TypeError, ValueError):
-        pass
-    try:
-        parsed = parsedate_to_datetime(text)
-    except (TypeError, ValueError, IndexError):
-        return None
-    if parsed is None:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return max(0.0, (parsed - datetime.now(timezone.utc)).total_seconds())
+def _parse_retry_after(value: Any, *, now: float | None = None) -> float | None:
+    """Parse Retry-After via the shared contract in :mod:`utils.scan.errors`."""
+    return _errors.parse_retry_after(value, now=now)
 
 
 # ---------------------------------------------------------------------------
@@ -129,12 +111,16 @@ def _status_error_class(status: int | None) -> ErrorClass:
     return ErrorClass.HTTP_ERROR
 
 
-def _status_failure(status: int | None, headers: dict | None, stage: str):
+def _status_failure(
+    status: int | None, headers: dict | None, stage: str, *, now: float | None = None
+):
     """Return (ErrorClass, stage, retry_after) for a non-200 HTTP status."""
     error_class = _status_error_class(status)
     retry_after = None
     if error_class is ErrorClass.HTTP_RATE_LIMIT:
-        retry_after = _parse_retry_after(_header(headers, "Retry-After"))
+        retry_after = _parse_retry_after(
+            _header(headers, "Retry-After"), now=now
+        )
     return error_class, stage, retry_after
 
 
@@ -248,7 +234,9 @@ def _playlist_content_error(content: str | None, headers: dict | None) -> ErrorC
     return None
 
 
-async def _load_playlist(session, url: str, headers: dict, timeout: float, http_semaphore):
+async def _load_playlist(
+    session, url: str, headers: dict, timeout: float, http_semaphore, now=None
+):
     """Fetch and parse an m3u8 playlist.
 
     Returns ``(m3u8_obj, response_info, error)`` where ``error`` is ``None`` or
@@ -267,7 +255,7 @@ async def _load_playlist(session, url: str, headers: dict, timeout: float, http_
     status = info.get("status")
     if status != 200:
         error_class, stage, retry_after = _status_failure(
-            status, info.get("headers") or {}, "playlist"
+            status, info.get("headers") or {}, "playlist", now=now
         )
         return None, info, (error_class, stage, retry_after)
 
@@ -369,6 +357,7 @@ async def probe_url_structured(
     http_semaphore=None,
     probe_semaphore=None,
     filter_resolution: bool | None = None,
+    now: float | Callable[[], float] | None = None,
 ) -> ProbeOutcome:
     """Probe ``url`` and return a classified :class:`ProbeOutcome`.
 
@@ -379,8 +368,19 @@ async def probe_url_structured(
     The caller-provided ``session`` is never closed; when ``session`` is None a
     session is created via ``speed.create_speed_test_session`` and closed
     before returning.  ``asyncio.CancelledError`` always propagates.
+
+    ``now`` optionally sets the reference time for parsing ``Retry-After``
+    HTTP-dates: pass a float timestamp or a zero-argument callable.  It
+    defaults to the current wall clock.
     """
     started = time.perf_counter()
+
+    def _retry_after_now() -> float | None:
+        if now is None:
+            return None
+        if callable(now):
+            return float(now())
+        return float(now)
 
     def elapsed_ms() -> float:
         return round((time.perf_counter() - started) * 1000.0, 2)
@@ -446,7 +446,7 @@ async def probe_url_structured(
 
             if status != 200:
                 error_class, status_stage, retry_after = _status_failure(
-                    status, response_headers, "headers"
+                    status, response_headers, "headers", now=_retry_after_now()
                 )
                 return _failure(
                     url, error_class, status_stage, result=info,
@@ -458,7 +458,8 @@ async def probe_url_structured(
         if _expects_playlist(current_url, response_headers):
             stage = "playlist"
             parsed, _playlist_info, error = await _load_playlist(
-                session, current_url, headers, timeout, http_semaphore
+                session, current_url, headers, timeout, http_semaphore,
+                now=_retry_after_now(),
             )
             if error is not None:
                 error_class, error_stage, retry_after = error
@@ -479,7 +480,8 @@ async def probe_url_structured(
                     info["fps"] = stream_frame_rate
                 variant_url = urljoin(current_url, best.uri)
                 variant, _variant_info, error = await _load_playlist(
-                    session, variant_url, headers, timeout, http_semaphore
+                    session, variant_url, headers, timeout, http_semaphore,
+                    now=_retry_after_now(),
                 )
                 if error is not None:
                     error_class, error_stage, retry_after = error
@@ -576,7 +578,7 @@ async def probe_url_structured(
             if metrics is None or download_info.get("status") != 200:
                 error_class, status_stage, retry_after = _status_failure(
                     download_info.get("status"), download_info.get("headers") or {},
-                    "download",
+                    "download", now=_retry_after_now(),
                 )
                 return _failure(
                     url, error_class, status_stage, result=info,
