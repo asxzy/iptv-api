@@ -1227,3 +1227,74 @@ def test_health_manager_defaults_match_config_policy(tmp_path, monkeypatch):
         assert manager.max_quarantine == 1800.0
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# 14. Late-discovered channel ref sharing an already-completed URL
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_late_source_new_channel_sharing_completed_url_is_emitted(tmp_path, monkeypatch):
+    """A late source that maps an already-probed URL to a new channel must
+    get the stored result fanned out without re-probing the URL."""
+    write_local(tmp_path, "")
+    make_source(tmp_path, ["http://src1.example/list.txt", "http://src2.example/list.txt"])
+    _patch_config(monkeypatch, "open_method", {"subscribe": True, "epg": False, "local": True})
+    _patch_config(monkeypatch, "open_subscribe", True)
+
+    probed = []
+
+    async def prober(url, headers=None, **kwargs):
+        probed.append(url)
+        return ok_outcome(url)
+
+    class ObservingAggregator(FakeAggregator):
+        def add_item(self, cate, name, item, **kwargs):
+            super().add_item(cate, name, item, **kwargs)
+            if (cate, name) == ("News", "CCTV-1") and item.get("url") == "http://shared.example/a.ts":
+                first_committed.set()
+
+    first_committed = asyncio.Event()
+    us = main_mod.UpdateSource()
+    us.ipv6_support = True
+    us.scan_clock = lambda: 10_000.0
+    us.scan_prober = prober
+    agg = ObservingAggregator()
+    us._test_agg = agg
+    us.scan_store = FakeStore(ScanStateStore(str(tmp_path / "scan_state.db"), clock=us.scan_clock))
+
+    async def fake_source_stream(entries, health_manager, **kwargs):
+        yield SourceFetchOutcome(
+            source="http://src1.example/list.txt",
+            ok=True,
+            entries=(
+                FetchedEntry(category="News", name="CCTV-1", url="http://shared.example/a.ts", source="http://src1.example/list.txt"),
+            ),
+            fetched_at=10_000.0,
+        )
+        # Wait until the first probe result has been announced (state committed
+        # as done) before the late source reveals the second channel.
+        await asyncio.wait_for(first_committed.wait(), timeout=2.0)
+        yield SourceFetchOutcome(
+            source="http://src2.example/list.txt",
+            ok=True,
+            entries=(
+                FetchedEntry(category="Sports", name="CCTV-5", url="http://shared.example/a.ts", source="http://src2.example/list.txt"),
+            ),
+            fetched_at=10_000.0,
+        )
+
+    us.source_fetcher = fake_source_stream
+    (tmp_path / "demo.txt").write_text("News,#genre#\nCCTV-1,\nSports,#genre#\nCCTV-5,\n", encoding="utf-8")
+
+    async def _start(cache):
+        us.aggregator = agg
+
+    us._start_aggregator = _start
+    await us.main()
+
+    assert probed.count("http://shared.example/a.ts") == 1, "shared URL must be probed once"
+    emitted = {(e["cate"], e["name"]) for e in agg.items if e["item"].get("url") == "http://shared.example/a.ts"}
+    assert ("News", "CCTV-1") in emitted
+    assert ("Sports", "CCTV-5") in emitted, "late channel sharing the completed URL must receive the result"

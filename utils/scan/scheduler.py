@@ -308,6 +308,9 @@ class ScanScheduler:
         self._wake = asyncio.Event()
         self._deferred_this_run: set[str] = set()
         self._completed_this_run: set[str] = set()
+        # Completed units whose stored result needs re-announcement because a
+        # late-discovered channel ref joined them after the probe finished.
+        self._pending_reannounce: set[str] = set()
         self._closed = False
         self._stopped_reason: str | None = None
         self._run_semaphore: asyncio.Semaphore | None = None
@@ -363,13 +366,22 @@ class ScanScheduler:
                 affected.append(unit)
             else:
                 merged = list(self._unit_refs.get(unit.unit_key, existing.refs))
+                added_refs = False
                 for ref in unit.refs:
                     if ref not in merged:
                         merged.append(ref)
+                        added_refs = True
                 existing.refs = merged
                 self._unit_refs[unit.unit_key] = list(merged)
                 existing.priority = max(existing.priority, unit.priority)
                 affected.append(existing)
+                if added_refs:
+                    # A late-discovered channel joined an already-finished
+                    # unit: its stored result must be fanned out to the new
+                    # ref(s) without re-probing the URL.
+                    stored = self.store.get_item(unit.unit_key)
+                    if stored is not None and stored.state == ITEM_DONE:
+                        self._pending_reannounce.add(unit.unit_key)
             item = ScanItem(
                 unit_key=unit.unit_key,
                 url=unit.url,
@@ -474,12 +486,16 @@ class ScanScheduler:
             while True:
                 if self._should_stop():
                     break
+                now = self.clock()
+                # Fan out finished results to late-joined refs first; this
+                # never probes and must not be blocked by max_items/duration.
+                if self._pending_reannounce:
+                    await self._drain_pending_reannounce(report, now=now)
                 if max_items is not None and probed_this_run >= max_items:
                     break
                 if duration is not None and (self.clock() - started_at) >= duration:
                     break
                 self._wake.clear()
-                now = self.clock()
                 # Claim enough rows to see past items deferred earlier in this
                 # run (they stay due in the store; we never touch their health).
                 claim_limit = (
@@ -989,6 +1005,72 @@ class ScanScheduler:
             ),
             latency_ms=outcome.latency_ms,
         )
+
+    async def _drain_pending_reannounce(
+        self, report: RunReport, *, now: float
+    ) -> None:
+        """Fan already-completed results out to refs that joined later.
+
+        A late-discovered channel ref shares an already-probed URL unit; its
+        stored result is refreshed with all refs and re-announced (without
+        re-probing) so the new channel/category receives the result.  Quality
+        flags are preserved so a rejected result stays invalid for ranking.
+        """
+        pending = list(self._pending_reannounce)
+        self._pending_reannounce.clear()
+        for key in pending:
+            if self._should_stop():
+                self._pending_reannounce.add(key)
+                continue
+            if key not in self._units:
+                continue
+            item = self.store.get_item(key)
+            if item is None or item.state != ITEM_DONE:
+                continue
+            result = dict(item.result or {})
+            self._refresh_result_refs(item, result)
+            if not self.store.update_result(key, result, now=now):
+                continue
+            stored = self.store.get_item(key) or item
+            flags = tuple(
+                ec
+                for ec in (
+                    _as_error_class(f)
+                    for f in (result.get("quality_flags") or ())
+                )
+                if ec is not None
+            )
+            outcome = ProbeOutcome(
+                url=stored.url,
+                ok=not flags,
+                result=dict(result),
+                error_class=(flags[0] if flags else None),
+                resolved_ip=result.get("resolved_ip"),
+                quality_flags=flags,
+                latency_ms=result.get("latency_ms"),
+            )
+            await self._invoke_callback(stored, outcome)
+
+    def _refresh_result_refs(self, item: ScanItem, result: dict) -> None:
+        unit = self._units.get(item.unit_key)
+        refs = self._unit_refs.get(item.unit_key) or (unit.refs if unit else [])
+        payload = [
+            {
+                "category": ref.category,
+                "name": ref.name,
+                "source": ref.source,
+            }
+            for ref in refs
+        ]
+        result["refs"] = payload
+        if len(payload) == 1:
+            result["cate"] = payload[0]["category"]
+            result["name"] = payload[0]["name"]
+            if payload[0]["source"] is not None:
+                result.setdefault("source", payload[0]["source"])
+        else:
+            result.pop("cate", None)
+            result.pop("name", None)
 
     def _build_result(self, item: ScanItem, outcome: ProbeOutcome, *, stale: bool = False) -> dict:
         """Merge probe metrics, quality flags, refs and convenience keys."""

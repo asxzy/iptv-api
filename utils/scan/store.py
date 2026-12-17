@@ -819,7 +819,30 @@ class ScanStateStore:
 
     def delete_item(self, unit_key: str) -> bool:
         with self._transaction() as conn:
-            cursor = conn.execute("DELETE FROM scan_items WHERE unit_key = ?", (unit_key,))
+            cursor = conn.execute(
+                "DELETE FROM scan_items WHERE unit_key = ?", (unit_key,)
+            )
+            return bool(cursor.rowcount)
+
+    def update_result(
+        self, unit_key: str, result: dict, *, now: float | None = None
+    ) -> bool:
+        """Replace an item's stored result payload without touching its state.
+
+        Used to annotate a completed unit's result (e.g. with newly joined
+        channel refs) for fan-out/re-announcement while keeping attempts,
+        result_at and freshness metadata unchanged.
+        """
+        at = self._now(now)
+        with self._transaction() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE scan_items
+                SET result_json = ?, updated_at = ?
+                WHERE unit_key = ?
+                """,
+                (_dumps(result), at, unit_key),
+            )
             return bool(cursor.rowcount)
 
     # ------------------------------------------------------------------

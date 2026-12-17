@@ -2151,3 +2151,151 @@ async def test_ip_circuit_opens_after_two_distinct_hosts_on_same_ip(store, clock
     assert report.probed == 3
     ip_health = store.get_scope_health(Scope.IP, ip)
     assert ip_health is not None and ip_health.state == CIRCUIT_OPEN
+
+
+# ---------------------------------------------------------------------------
+# Late-discovered refs joining an already-completed unit
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_late_ref_joining_fresh_done_unit_reannounces_without_reprobe(store, clock):
+    """A new channel sharing a fresh done URL gets the stored result without
+    re-probing (one probe per (url, headers) unit, fanned out to all refs)."""
+    prober, calls, _ = make_prober()
+    announced = []
+
+    def callback(item, outcome):
+        announced.append((item, outcome))
+
+    scheduler = make_scheduler(
+        store, prober, clock, ttl_seconds=100.0, result_callback=callback
+    )
+    scheduler.add_refs([ref("news", "A", "http://host.test/a")])
+    first = await scheduler.run()
+    assert first.probed == 1 and len(calls) == 1
+    assert len(announced) == 1
+    assert [r["name"] for r in announced[0][0].result["refs"]] == ["A"]
+
+    clock.advance(10)
+    scheduler.add_refs([ref("sports", "B", "http://host.test/a")])
+    second = await scheduler.run()
+
+    assert len(calls) == 1, "fresh completed unit must not be re-probed for a new ref"
+    assert second.probed == 0
+    assert len(announced) == 2, "the new channel must receive the stored result"
+    item, outcome = announced[1]
+    assert outcome.ok is True
+    assert [(r["category"], r["name"]) for r in item.result["refs"]] == [
+        ("news", "A"),
+        ("sports", "B"),
+    ]
+    stored = store.get_item(unit_key("http://host.test/a"))
+    assert stored.state == ITEM_DONE
+    assert [(r["category"], r["name"]) for r in stored.result["refs"]] == [
+        ("news", "A"),
+        ("sports", "B"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_late_ref_joining_completed_unit_in_streaming_run_is_fanned_out(store, clock):
+    """Within one streaming run (TTL=0) a late ref joining a unit already
+    completed this run is announced to the new channel without re-probing."""
+    prober, calls, _ = make_prober()
+    announced = []
+
+    def callback(item, outcome):
+        announced.append(item)
+
+    scheduler = make_scheduler(
+        store, prober, clock, ttl_seconds=0.0, result_callback=callback
+    )
+    task = asyncio.create_task(scheduler.run(until_idle=True, wait_for_input=True))
+    scheduler.add_refs([ref("news", "A", "http://host.test/a")])
+    for _ in range(200):
+        await asyncio.sleep(0)
+        if announced:
+            break
+    assert len(calls) == 1 and len(announced) == 1
+
+    scheduler.add_refs([ref("sports", "B", "http://host.test/a")])
+    for _ in range(200):
+        await asyncio.sleep(0)
+        if len(announced) >= 2:
+            break
+    assert len(announced) == 2, "late ref must be announced for the new channel"
+    assert [(r["category"], r["name"]) for r in announced[1].result["refs"]] == [
+        ("news", "A"),
+        ("sports", "B"),
+    ]
+    assert len(calls) == 1, "completed unit must not be re-probed in the same run"
+
+    scheduler.close_input()
+    report = await asyncio.wait_for(task, timeout=2.0)
+    assert report.probed == 1
+
+
+@pytest.mark.asyncio
+async def test_late_ref_does_not_bypass_failed_unit_backoff_or_circuit(store, clock):
+    """Adding a ref to a failed unit must keep its state/backoff; the ref is
+    included when the unit eventually retries."""
+    async def behaviour(url, headers):
+        return fail(url, ErrorClass.CONNECT_REFUSED)
+
+    prober, calls, _ = make_prober(behaviour)
+    announced = []
+    scheduler = make_scheduler(
+        store,
+        prober,
+        clock,
+        ttl_seconds=0.0,
+        result_callback=lambda item, outcome: announced.append(item),
+    )
+    units = scheduler.add_refs([ref("news", "A", "http://dead.test/a")])
+    first = await scheduler.run()
+    assert first.failed == 1 and len(calls) == 1
+    key = units[0].unit_key
+    failed_item = store.get_item(key)
+    assert failed_item.state == ITEM_FAILED
+    assert failed_item.next_retry_at > clock()
+
+    clock.advance(1)  # still inside backoff
+    scheduler.add_refs([ref("sports", "B", "http://dead.test/a")])
+    second = await scheduler.run()
+    assert len(calls) == 1, "failed unit must not be re-probed inside its backoff"
+    assert second.failed == 0
+    after = store.get_item(key)
+    assert after.state == ITEM_FAILED
+    assert after.attempts == failed_item.attempts
+
+
+@pytest.mark.asyncio
+async def test_late_ref_on_fresh_done_unit_with_quality_flags_reannounces_invalid(store, clock):
+    """Re-announcement preserves quality flags so a rejected result is not
+    promoted as newly valid."""
+    async def behaviour(url, headers):
+        return ok(url, quality_flags=(ErrorClass.LOW_SPEED,))
+
+    prober, calls, _ = make_prober(behaviour)
+    announced = []
+    scheduler = make_scheduler(
+        store,
+        prober,
+        clock,
+        ttl_seconds=100.0,
+        result_callback=lambda item, outcome: announced.append((item, outcome)),
+    )
+    scheduler.add_refs([ref("news", "A", "http://host.test/a")])
+    await scheduler.run()
+    assert len(announced) == 1
+
+    clock.advance(5)
+    scheduler.add_refs([ref("sports", "B", "http://host.test/a")])
+    await scheduler.run()
+    assert len(calls) == 1
+    assert len(announced) == 2
+    item, outcome = announced[1]
+    assert outcome.is_quality_failure is True
+    assert ErrorClass.LOW_SPEED in outcome.quality_flags
+    assert item.result["quality_flags"] == ["low_speed"]
