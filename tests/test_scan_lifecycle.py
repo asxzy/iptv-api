@@ -900,3 +900,46 @@ def test_entrypoint_propagates_service_exit_status(tmp_path):
     # Remaining children were stopped so the container can exit cleanly.
     assert harness.markers["main_stopped"].exists() is True
     assert harness.markers["nginx_stopped"].exists() is True
+
+
+def test_entrypoint_grace_margin_exceeds_python_drain_timeout():
+    """Supervisor grace window must leave headroom over the Python drain timeout."""
+    with open(_ENTRYPOINT, "r", encoding="utf-8") as fh:
+        script = fh.read()
+    assert 'SHUTDOWN_GRACE_SECONDS="${SHUTDOWN_GRACE_SECONDS:-20}"' in script
+    assert "*[!0-9]*) SHUTDOWN_GRACE_SECONDS=20" in script
+    import inspect
+    from utils.scan import lifecycle
+
+    sig = inspect.signature(lifecycle.run_with_graceful_shutdown)
+    assert sig.parameters["drain_timeout"].default == 10.0
+    assert 20 > sig.parameters["drain_timeout"].default
+    # Signal arrives before child PIDs are assigned: every start site
+    # re-checks and TERMs the just-spawned child before reaping.
+    assert script.count('if [ "$SHUTDOWN_REQUESTED" -ne 0 ]; then') >= 4
+    for pid_var in ("NGINX_PID", "MAIN_PID", "GUNICORN_PID"):
+        assert f'kill -TERM "${pid_var}"' in script
+
+
+def test_entrypoint_handles_early_signal_cleanly(tmp_path):
+    """A signal arriving right after startup cleans up children and exits 143."""
+    harness = _EntrypointHarness(tmp_path, pipeline="wait")
+    proc = harness.start()
+    try:
+        assert _wait_for(harness.markers["nginx_started"]), "nginx never started"
+        proc.send_signal(signal.SIGTERM)
+        try:
+            rc = proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+            rc = proc.wait(timeout=10)
+    finally:
+        harness.cleanup()
+    assert rc == 143
+    leftover = [m for name, m in harness.markers.items() if name.endswith("_pid") and m.exists()]
+    for pid_file in leftover:
+        try:
+            os.kill(int(pid_file.read_text().strip()), 0)
+            raise AssertionError("child process left running after shutdown")
+        except (ProcessLookupError, ValueError, OSError):
+            pass

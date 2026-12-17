@@ -110,7 +110,7 @@ def _epg_dedup_key(url) -> str:
     return key.lower()
 
 
-async def get_epg(names=None, callback=None, extra_entries=None):
+async def get_epg(names=None, callback=None, extra_entries=None, allow_disable_file=True):
     normalized_names = {format_channel_name(name) for name in (names or []) if name}
     whitelist_entries, default_entries = get_subscribe_entries(constants.epg_path)
     configured_entries = whitelist_entries + default_entries
@@ -149,11 +149,20 @@ async def get_epg(names=None, callback=None, extra_entries=None):
     session = Session()
     open_unmatch_category = config.open_unmatch_category
     open_auto_disable_source = config.open_auto_disable_source
+    # The update pipeline never mutates config/epg.txt; auto-disable is only
+    # applied for legacy standalone direct callers (allow_disable_file=True).
+    allow_disable_file = bool(allow_disable_file)
     disabled_urls = set()
     disabled_lock = Lock()
 
     def _mark_disabled(source_url: str, reason: str):
         if not open_auto_disable_source or not source_url:
+            return
+        if not allow_disable_file:
+            logger.warning(
+                t("msg.auto_disable_source").format(name=t("name.epg"), url=source_url, reason=reason)
+                + " (auto-disable file edit skipped in pipeline)"
+            )
             return
         with disabled_lock:
             disabled_urls.add(source_url)
@@ -234,7 +243,7 @@ async def get_epg(names=None, callback=None, extra_entries=None):
     pbar.close()
     active_count = len(configured_entries)
     disabled_count = 0
-    if disabled_urls:
+    if disabled_urls and allow_disable_file:
         counts = disable_urls_in_file(constants.epg_path, disabled_urls)
         active_count = counts["active"]
         disabled_count = counts["disabled"]

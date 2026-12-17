@@ -48,6 +48,7 @@ def _clean_adapter(monkeypatch):
     monkeypatch.setattr(frozen, "_frozen", {})
     monkeypatch.setattr(frozen, "_bound_store", None)
     monkeypatch.setattr(frozen, "_store_frozen", set())
+    monkeypatch.setattr(frozen, "_bound_pre_frozen", None)
     yield
     frozen.unbind_store()
 
@@ -361,3 +362,150 @@ def test_save_with_bound_store_exports_store_frozen_snapshot(monkeypatch, clock,
     with gzip.open(path, "rb") as f:
         payload = pickle.load(f)
     assert "http://export.example/a.ts" in payload
+
+
+# ---------------------------------------------------------------------------
+# 5. M2: fingerprinted unit keys, mismatch/normalized, unbind state, migration
+# ---------------------------------------------------------------------------
+
+
+def test_fingerprinted_unit_key_failed_item_matches_by_url(monkeypatch, clock, store):
+    _FrozenNow(monkeypatch, clock)
+    now = clock()
+    from utils.scan.priority import unit_key
+
+    url = "http://fp.example/a.ts"
+    key = unit_key(url, {"User-Agent": "ua"})
+    assert key != url
+    store.upsert_item(
+        ScanItem(
+            unit_key=key,
+            url=url,
+            headers={"User-Agent": "ua"},
+            state=ITEM_FAILED,
+            next_retry_at=now + 120,
+        )
+    )
+    frozen.bind_store(store)
+    assert frozen.is_url_frozen(url) is True
+    assert url in frozen.get_current_frozen_set()
+    assert frozen.is_url_frozen("http://FP.EXAMPLE/a.ts") is True
+
+    # Store url-scope circuit keyed by normalized url with a non-normalized input.
+    other = "http://Circuit.Example:80/b.ts"
+    store.open_circuit(Scope.URL.value, "http://circuit.example/b.ts", open_until=now + 100, now=now)
+    assert frozen.is_url_frozen(other) is True
+    assert frozen.is_url_frozen("http://CIRCUIT.example/b.ts") is True
+
+
+def test_unbind_clears_store_mirror_and_preserves_legacy_state(monkeypatch, clock, store, tmp_path):
+    _FrozenNow(monkeypatch, clock)
+    legacy = "http://legacy-bound.example/a.ts"
+    # Legacy in-memory entry exists before binding.
+    frozen.mark_url_bad(legacy)
+    assert frozen.is_url_frozen(legacy) is True
+
+    frozen.bind_store(store)
+    now = clock()
+    store.upsert_item(ScanItem(
+        unit_key="http://store-only.example/b.ts",
+        url="http://store-only.example/b.ts",
+        state=ITEM_FAILED,
+        next_retry_at=now + 100,
+    ))
+    frozen.sync_from_store(store)
+    assert "http://store-only.example/b.ts" in frozen._store_frozen
+    assert frozen.is_url_frozen("http://store-only.example/b.ts") is True
+
+    frozen.unbind_store()
+    assert frozen.get_bound_store() is None
+    assert frozen._store_frozen == set()
+    assert frozen.is_url_frozen("http://store-only.example/b.ts") is False
+    # Legacy entry mirrored partially remains readable, no store leak.
+    assert frozen.is_url_frozen(legacy) is True
+    assert frozen.get_current_frozen_set() == {legacy}
+
+
+def test_load_migration_idempotent_and_does_not_override_store_progress(tmp_path, clock, store):
+    path = tmp_path / "frozen.gz"
+    now = int(clock())
+    with gzip.open(path, "wb") as f:
+        pickle.dump(
+            {
+                "http://old.example/progressed.ts": {
+                    "bad_count": 3, "last_bad": now - 10, "frozen_until": now + 500,
+                },
+                "http://old.example/new.ts": {
+                    "bad_count": 1, "last_bad": now - 10, "frozen_until": now + 500,
+                },
+            },
+            f,
+        )
+    # Store already has newer DONE result for one URL.
+    store.upsert_item(ScanItem(
+        unit_key="http://old.example/progressed.ts",
+        url="http://old.example/progressed.ts",
+        state=ITEM_DONE,
+        result={"speed": 9.9},
+        result_at=now - 5,
+    ))
+    frozen.bind_store(store)
+    frozen.load(str(path))
+    progressed = store.get_item("http://old.example/progressed.ts")
+    assert progressed.state == ITEM_DONE and progressed.result == {"speed": 9.9}
+    new_item = store.get_item("http://old.example/new.ts")
+    assert new_item is not None and new_item.state == ITEM_FAILED
+    # Second load does not re-import or reset anything.
+    frozen.load(str(path))
+    assert store.get_item("http://old.example/new.ts").state == ITEM_FAILED
+    assert store.get_item("http://old.example/progressed.ts").state == ITEM_DONE
+
+
+def test_mark_bad_and_good_sync_fingerprinted_item(monkeypatch, clock, store):
+    _FrozenNow(monkeypatch, clock)
+    from utils.scan.priority import unit_key
+
+    url = "http://fp-sync.example/a.ts"
+    key = unit_key(url, {"User-Agent": "ua"})
+    store.upsert_item(ScanItem(
+        unit_key=key, url=url, headers={"User-Agent": "ua"},
+        state=ITEM_DONE, result={"speed": 7.0},
+    ))
+    frozen.bind_store(store)
+    frozen.mark_url_bad(url)
+    assert frozen.is_url_frozen(url) is True
+    # Circuit opened at normalized url key.
+    health = store.get_scope_health(Scope.URL.value, url)
+    assert health is not None and health.state == "open"
+    # Done item preserved (freeze comes from circuit).
+    assert store.get_item(key).state == ITEM_DONE
+    frozen.mark_url_good(url)
+    assert store.get_scope_health(Scope.URL.value, url).state == "closed"
+    assert frozen.is_url_frozen(url) is False
+
+
+def test_import_missing_legacy_skips_urls_with_fingerprinted_store_item(tmp_path, clock, store):
+    url = "http://fp-legacy.example/a.ts"
+    from utils.scan.priority import unit_key
+
+    key = unit_key(url, {"User-Agent": "ua"})
+    store.upsert_item(ScanItem(
+        unit_key=key, url=url, headers={"User-Agent": "ua"},
+        state=ITEM_DONE, result={"speed": 8.8},
+    ))
+    path = tmp_path / "frozen.gz"
+    now = int(clock())
+    with gzip.open(path, "wb") as f:
+        pickle.dump({
+            url: {"bad_count": 5, "last_bad": now - 10, "frozen_until": now + 999},
+            "http://fp-legacy.example/fresh.ts": {
+                "bad_count": 1, "last_bad": now - 10, "frozen_until": now + 999,
+            },
+        }, f)
+    imported = frozen.import_missing_legacy(store, str(path), now=clock())
+    assert imported == 1
+    assert store.get_item(key).state == ITEM_DONE
+    assert store.get_item(key).result == {"speed": 8.8}
+    assert store.get_item("http://fp-legacy.example/fresh.ts").state == ITEM_FAILED
+    # Idempotent: no new rows / no clobber on a second call.
+    assert frozen.import_missing_legacy(store, str(path), now=clock()) == 0

@@ -38,8 +38,11 @@ from utils.tools import (
     get_datetime_now,
     get_url_host,
     check_ipv_type_match,
-    convert_to_m3u,
     custom_print,
+    get_epg_url,
+    get_logo_url,
+    get_channel_epg_id,
+    join_url,
     get_name_uri_from_dir,
     get_resolution_value,
     get_public_url,
@@ -1208,6 +1211,178 @@ def generate_channel_statistic(logger, cate, name, values):
 _WRITTEN_CONTENT_DIGESTS = {}
 
 
+def _atomic_write_text_file(path: str, content: str) -> None:
+    """Write ``content`` to ``path`` durably and atomically.
+
+    Writes a sibling temp file (``<name>.tmp.<pid>.<random>``), flushes +
+    fsyncs it, then ``os.replace``s the target.  On any failure the temp file
+    is removed and the previous target content is left intact; the exception
+    propagates so callers can tell the write did not commit (never fall back
+    to a plain non-atomic ``open(path, "w")``).
+    """
+    target_dir = os.path.dirname(path) or "."
+    os.makedirs(target_dir, exist_ok=True)
+    prefix = f"{os.path.basename(path)}.tmp.{os.getpid()}."
+    fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=prefix, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmpf:
+            tmpf.write(content)
+            tmpf.flush()
+            os.fsync(tmpf.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    try:
+        os.chmod(path, 0o644)
+    except Exception:
+        pass
+
+
+def _build_m3u_content(path: str, first_channel_name, data, content: str) -> str:
+    """Render the M3U companion for the generated TXT ``content`` in memory.
+
+    Mirrors ``utils.tools.convert_to_m3u`` so both files can be staged and
+    replaced atomically without a half-written companion.
+    """
+    m3u_output = f'#EXTM3U x-tvg-url="{get_epg_url()}"\n' if config.open_epg else "#EXTM3U\n"
+    current_group = None
+    logo_url = get_logo_url()
+    from_fanmingming = "https://raw.githubusercontent.com/fanmingming/live/main/tv" in logo_url
+    for line in content.splitlines():
+        trimmed_line = line.strip()
+        if trimmed_line == "":
+            continue
+        if "#genre#" in trimmed_line:
+            current_group = trimmed_line.replace(",#genre#", "").strip()
+            continue
+        try:
+            original_channel_name, _, channel_link = map(
+                str.strip, trimmed_line.partition(",")
+            )
+        except Exception:
+            continue
+        use_name = first_channel_name if current_group in (
+            t("content.update_time"), t("content.update_running")
+        ) else original_channel_name
+        processed_channel_name = use_name
+        if from_fanmingming:
+            processed_channel_name = re.sub(
+                r"(CCTV|CETV)-(\d+)(\+.*)?",
+                lambda m: f"{m.group(1)}{m.group(2)}" + ("+" if m.group(3) else ""),
+                use_name,
+            )
+        tvg_id = get_channel_epg_id(use_name) or processed_channel_name
+
+        item_data = {}
+        if data:
+            item_list = data.get(original_channel_name, [])
+            for item in item_list:
+                if item["url"] == channel_link:
+                    item_data = item
+                    break
+        channel_logo = ""
+        if config.open_subscribe_logo and item_data:
+            channel_logo = item_data.get("tvg_logo") or ""
+        if not channel_logo:
+            channel_logo = join_url(logo_url, f"{processed_channel_name}.{config.logo_type}")
+
+        m3u_output += (
+            f'#EXTINF:-1 tvg-id="{tvg_id}" tvg-name="{processed_channel_name}" '
+            f'tvg-logo="{channel_logo}"'
+        )
+        if current_group:
+            m3u_output += f' group-title="{current_group}"'
+        if item_data:
+            catchup = item_data.get("catchup")
+            if catchup:
+                for key, value in catchup.items():
+                    m3u_output += f' {key}="{value}"'
+        m3u_output += f",{original_channel_name}\n"
+        item_headers = dict(item_data.get("headers") or {}) if item_data else {}
+        if config.user_agent and "User-Agent" not in item_headers:
+            item_headers["User-Agent"] = config.user_agent
+        for key, value in item_headers.items():
+            m3u_output += f"#EXTVLCOPT:http-{key.lower()}={value}\n"
+        m3u_output += f"{channel_link}\n"
+    return m3u_output
+
+
+def _atomic_write_result_pair(path: str, content: str, m3u_content: str) -> None:
+    """Stage both result TXT and its M3U companion, then replace together.
+
+    Both temp files are flushed + fsynced before the first replace; if either
+    replace fails the remaining temp file is cleaned up and the error
+    propagates.  (The two renames cannot be one filesystem transaction, but
+    all fallible preparation happens before either target is touched.)
+    """
+    txt_path = path
+    m3u_path = os.path.splitext(path)[0] + ".m3u"
+    txt_dir = os.path.dirname(txt_path) or "."
+    m3u_dir = os.path.dirname(m3u_path) or "."
+    os.makedirs(txt_dir, exist_ok=True)
+    os.makedirs(m3u_dir, exist_ok=True)
+    old_txt = None
+    txt_existed = os.path.exists(txt_path)
+    if txt_existed:
+        with open(txt_path, "r", encoding="utf-8") as fh:
+            old_txt = fh.read()
+    txt_fd, txt_tmp = tempfile.mkstemp(
+        dir=txt_dir, prefix=f"{os.path.basename(txt_path)}.tmp.{os.getpid()}.", suffix=".tmp"
+    )
+    m3u_tmp = None
+    txt_replaced = False
+    try:
+        with os.fdopen(txt_fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        m3u_fd, m3u_tmp = tempfile.mkstemp(
+            dir=m3u_dir, prefix=f"{os.path.basename(m3u_path)}.tmp.{os.getpid()}.", suffix=".tmp"
+        )
+        with os.fdopen(m3u_fd, "w", encoding="utf-8") as fish:
+            fish.write(m3u_content)
+            fish.flush()
+            os.fsync(fish.fileno())
+        os.replace(txt_tmp, txt_path)
+        txt_tmp = None
+        txt_replaced = True
+        os.replace(m3u_tmp, m3u_path)
+        m3u_tmp = None
+    except BaseException:
+        # Roll back the first rename if the companion rename failed so the
+        # pair keeps its previous consistent contents (atomic temp write).
+        if txt_replaced:
+            if old_txt is not None:
+                try:
+                    _atomic_write_text_file(txt_path, old_txt)
+                except Exception:
+                    pass
+            elif not txt_existed:
+                try:
+                    os.unlink(txt_path)
+                except OSError:
+                    pass
+        for leftover in (txt_tmp, m3u_tmp):
+            if leftover:
+                try:
+                    os.unlink(leftover)
+                except OSError:
+                    pass
+        raise
+    try:
+        os.chmod(txt_path, 0o644)
+    except Exception:
+        pass
+    try:
+        os.chmod(m3u_path, 0o644)
+    except Exception:
+        pass
+
+
 def process_write_content(
         path: str,
         data: CategoryChannelData,
@@ -1340,30 +1515,13 @@ def process_write_content(
             content = f"{update_title},#genre#\n{now},{value}\n\n{content}"
         else:
             content += f"\n\n{update_title},#genre#\n{now},{value}"
-    try:
-        target_dir = os.path.dirname(path) or "."
-        os.makedirs(target_dir, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False, dir=target_dir,
-                                         prefix=os.path.basename(path) + ".tmp.") as tmpf:
-            tmpf.write(content)
-            tmp_path = tmpf.name
-        os.replace(tmp_path, path)
-        try:
-            os.chmod(path, 0o644)
-        except Exception:
-            pass
-    except Exception:
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(content)
-        except Exception as e:
-            logger.error(t("msg.write_error").format(info=e))
-            return
-    try:
-        convert_to_m3u(path, first_channel_name, data=result_data, content=content)
-        _WRITTEN_CONTENT_DIGESTS[path] = render_signature
-    except Exception as e:
-        print(t("msg.write_error").format(info=f"convert m3u error: {e}"), flush=True)
+    # Render M3U in memory before touching the target so a rendering error
+    # cannot leave a new TXT next to a stale M3U.
+    m3u_content = _build_m3u_content(path, first_channel_name, result_data, content)
+    # Atomic pair write: failures propagate so the aggregator never updates
+    # its in-memory result/store for a write that did not commit.
+    _atomic_write_result_pair(path, content, m3u_content)
+    _WRITTEN_CONTENT_DIGESTS[path] = render_signature
     return True
 
 
@@ -1444,4 +1602,7 @@ def write_channel_to_file(data, ipv6=False, first_channel_name=None, skip_print=
         if not skip_print:
             logger.info(t("msg.write_success"))
     except Exception as e:
+        # Propagate: callers (the aggregator) must know the write failed so
+        # they do not update self.result / result_store with unpersisted state.
         logger.error(t("msg.write_error").format(info=e))
+        raise

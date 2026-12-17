@@ -27,6 +27,7 @@ from updates.subscribe.source_fetcher import (
     read_source_snapshot,
     save_source_snapshot,
     snapshot_is_fresh,
+    stream_available_sources,
     stream_source_entries,
 )
 
@@ -741,3 +742,40 @@ def test_snapshot_gzip_roundtrip(tmp_path):
     assert path.read_bytes()[:2] == b"\x1f\x8b"
     loaded = load_source_snapshot(str(path), source="http://src.example/list.txt", now=120.0)
     assert loaded == _sample_outcome()
+
+
+# ---------------------------------------------------------------------------
+# N3: stream_available_sources dedups duplicate source URLs before claiming
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_stream_available_sources_dedups_duplicate_urls_before_claim(tmp_path):
+    from utils.scan.source_health import SourceHealthManager
+    from utils.scan.store import ScanStateStore
+
+    store = ScanStateStore(str(tmp_path / "scan.db"), clock=lambda: 10_000.0)
+    health = SourceHealthManager(store, clock=lambda: 10_000.0)
+    fetched = []
+
+    async def fetch_fn(entry):
+        url = entry["url"] if isinstance(entry, dict) else entry
+        fetched.append(url)
+        return {"CCTV1": [{"url": "http://cdn.example/1.ts"}]}
+
+    seen_sources = []
+    try:
+        async for outcome in stream_available_sources(
+            ["http://dup.example/list.txt", "http://dup.example/list.txt",
+             "http://other.example/list.txt"],
+            health,
+            fetch_fn=fetch_fn,
+            channel_items={"News": {"CCTV1": [{"url": "http://cdn.example/1.ts"}]}},
+            now=10_000.0,
+        ):
+            seen_sources.append(outcome.source)
+    finally:
+        store.close()
+    assert fetched.count("http://dup.example/list.txt") == 1
+    assert fetched.count("http://other.example/list.txt") == 1
+    assert sorted(seen_sources) == ["http://dup.example/list.txt", "http://other.example/list.txt"]

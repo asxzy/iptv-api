@@ -53,7 +53,7 @@ async def test_store_populated_after_atomic_write():
     try:
         agg.add_item(
             "Sports", "CCTV1",
-            {"url": "http://cdn.example/1.ts", "speed": 5.0, "delay": 50},
+            {"url": "http://cdn.example/1.ts", "origin": "subscribe", "host": "cdn.example", "ipv_type": "ipv4", "speed": 5.0, "delay": 50},
             is_valid=True,
         )
         await agg.flush_once(force=True)
@@ -83,7 +83,7 @@ async def test_force_flush_always_stores():
     try:
         agg.add_item(
             "Sports", "CCTV1",
-            {"url": "http://cdn.example/1.ts", "speed": 5.0, "delay": 50},
+            {"url": "http://cdn.example/1.ts", "origin": "subscribe", "host": "cdn.example", "ipv_type": "ipv4", "speed": 5.0, "delay": 50},
             is_valid=True,
         )
         await agg.flush_once(force=True)
@@ -112,7 +112,7 @@ async def test_flush_accumulates_items():
     try:
         agg.add_item(
             "Sports", "CCTV1",
-            {"url": "http://cdn.example/1.ts", "speed": 5.0, "delay": 50},
+            {"url": "http://cdn.example/1.ts", "origin": "subscribe", "host": "cdn.example", "ipv_type": "ipv4", "speed": 5.0, "delay": 50},
             is_valid=True,
         )
         await agg.flush_once(force=True)
@@ -120,7 +120,7 @@ async def test_flush_accumulates_items():
 
         agg.add_item(
             "Sports", "CCTV1",
-            {"url": "http://cdn.example/2.ts", "speed": 3.0, "delay": 100},
+            {"url": "http://cdn.example/2.ts", "origin": "subscribe", "host": "cdn.example", "ipv_type": "ipv4", "speed": 3.0, "delay": 100},
             is_valid=True,
         )
         await agg.flush_once(force=True)

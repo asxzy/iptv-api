@@ -55,9 +55,12 @@ NGINX_PID=""
 GUNICORN_PID=""
 SHUTDOWN_REQUESTED=0
 SHUTDOWN_STATUS=143
-SHUTDOWN_GRACE_SECONDS="${SHUTDOWN_GRACE_SECONDS:-10}"
+# main.py's lifecycle drain_timeout defaults to 10s; give the pipeline a
+# larger shell grace window (20s) so the application's own bounded graceful
+# shutdown/checkpoint completes before this supervisor escalates to KILL.
+SHUTDOWN_GRACE_SECONDS="${SHUTDOWN_GRACE_SECONDS:-20}"
 case "$SHUTDOWN_GRACE_SECONDS" in
-  ''|*[!0-9]*) SHUTDOWN_GRACE_SECONDS=10 ;;
+  ''|*[!0-9]*) SHUTDOWN_GRACE_SECONDS=20 ;;
 esac
 
 # Busybox sleep may reject fractional values; pick a tick size that works so
@@ -132,13 +135,24 @@ on_signal() {
 
 trap on_signal TERM INT QUIT
 
+# A stop signal can arrive before a child's PID has been assigned (so the
+# trap could not forward TERM to it) or even before it was spawned.  Each
+# start site re-checks and sends TERM once to the just-spawned child before
+# reaping, so it still shuts down gracefully instead of waiting for KILL.
 nginx -g 'daemon off;' &
 NGINX_PID=$!
+
+if [ "$SHUTDOWN_REQUESTED" -ne 0 ]; then
+  kill -TERM "$NGINX_PID" 2>/dev/null || true
+  stop_children
+  exit "$SHUTDOWN_STATUS"
+fi
 
 python -u "$APP_WORKDIR/main.py" &
 MAIN_PID=$!
 
 if [ "$SHUTDOWN_REQUESTED" -ne 0 ]; then
+  kill -TERM "$MAIN_PID" 2>/dev/null || true
   stop_children
   exit "$SHUTDOWN_STATUS"
 fi
@@ -155,6 +169,12 @@ fi
 python -u -m gunicorn service.app:app -b 127.0.0.1:$APP_PORT \
     --workers=1 --worker-class=gthread --threads=16 --timeout=1000 &
 GUNICORN_PID=$!
+
+if [ "$SHUTDOWN_REQUESTED" -ne 0 ]; then
+  kill -TERM "$GUNICORN_PID" 2>/dev/null || true
+  stop_children
+  exit "$SHUTDOWN_STATUS"
+fi
 
 # Supervise the service.  Polling keeps signals responsive between ticks; a
 # trapped signal sets SHUTDOWN_REQUESTED and forwards TERM to the children.

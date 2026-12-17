@@ -63,7 +63,6 @@ from utils.tools import (
     to_serializable,
     get_subscribe_entries,
     count_disabled_urls,
-    disable_urls_in_file,
     get_url_host,
     fast_get_ipv_type,
     check_url_by_keywords,
@@ -130,12 +129,13 @@ class UpdateSource:
         self._scan_metadata: dict[tuple, dict] = {}
         self._scan_results: dict[str, dict[str, list]] = {}
         self._scan_channels: set[tuple[str, str]] = set()
-        self._scan_outcomes: list = []
         self._scan_registered = 0
         self._scan_completed = 0
         self._scan_probed = 0
         self._scan_total = 0
-        self._scan_status_counter = 0
+        self._refs_version = 0
+        self._pipeline_cleanup_done = False
+        self._last_final_result = None
         self._subscribe_whitelist_entries: list = []
 
     # ----------------------------
@@ -172,12 +172,30 @@ class UpdateSource:
             return {}
 
     def _save_cache(self, cache_result: dict):
+        """Persist the history cache atomically (gzip temp + fsync + replace).
+
+        Any failure removes the temp file, keeps the previous cache intact
+        and propagates so the caller logs it without skipping store close.
+        """
+        import tempfile as _tempfile
         serializable = to_serializable(cache_result or {})
-        cache_dir = os.path.dirname(constants.cache_path)
-        if cache_dir:
-            os.makedirs(cache_dir, exist_ok=True)
-        with gzip.open(constants.cache_path, "wb") as f:
-            pickle.dump(serializable, f)
+        cache_dir = os.path.dirname(constants.cache_path) or "."
+        os.makedirs(cache_dir, exist_ok=True)
+        prefix = f"{os.path.basename(constants.cache_path)}.tmp.{os.getpid()}."
+        fd, tmp_path = _tempfile.mkstemp(dir=cache_dir, prefix=prefix, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                with gzip.GzipFile(fileobj=f, mode="wb") as gz:
+                    pickle.dump(serializable, gz)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, constants.cache_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
     # ----------------------------
     # stage 1: prepare
@@ -329,10 +347,16 @@ class UpdateSource:
             whitelist=whitelist_urls,
             callback=self.update_progress,
             epg_urls_out=epg_urls_out,
+            allow_disable_file=False,
         )
 
     async def _fetch_epg(self, channel_names: list[str], extra_entries: list = None):
-        return await get_epg(channel_names, callback=self.update_progress, extra_entries=extra_entries)
+        return await get_epg(
+            channel_names,
+            callback=self.update_progress,
+            extra_entries=extra_entries,
+            allow_disable_file=False,
+        )
 
     async def visit_page(self, channel_names: list[str] = None):
         """
@@ -472,15 +496,32 @@ class UpdateSource:
                         lease_seconds=float(self._scan_cfg("scan_lease_seconds", 60.0)),
                     )
             except Exception:
-                logger.exception("Could not open the scan state store; continuing without persistence")
-                return None
+                logger.exception("Could not open the persistent scan state store; falling back to in-memory non-persistent store")
+                if not persist:
+                    return None
+                try:
+                    store = ScanStateStore(
+                        ":memory:",
+                        clock=self.scan_clock,
+                        lease_seconds=float(self._scan_cfg("scan_lease_seconds", 60.0)),
+                    )
+                    logger.warning("Scan state store running without persistence (in-memory fallback)")
+                except Exception:
+                    logger.exception("In-memory scan state store fallback failed; continuing without scheduler")
+                    return None
             self.scan_store = store
             self._scan_store_owned = True
 
         # Migrate legacy frozen.gz once; existing items are never clobbered.
         try:
             if persist and os.path.exists(constants.frozen_path):
-                imported = store.import_frozen(constants.frozen_path, now=self.scan_clock())
+                # Idempotent single-owner migration: never re-import entries
+                # the store already tracks (INSERT OR IGNORE, and URLs with
+                # any existing raw/normalized/fingerprinted item are skipped)
+                # so newer store progress can never be clobbered on restart.
+                imported = frozen.import_missing_legacy(
+                    store, constants.frozen_path, now=self.scan_clock()
+                )
                 if imported:
                     logger.info("Migrated %d frozen URL(s) into the scan state store", imported)
         except Exception:
@@ -638,10 +679,24 @@ class UpdateSource:
                     )
         return refs
 
+    def _bump_refs_version(self) -> None:
+        self._refs_version = getattr(self, "_refs_version", 0) + 1
+
     def _register_outcome_entries(self, scheduler, outcome) -> int:
-        """Turn one source outcome's entries into scheduler refs."""
-        entries = getattr(outcome, "entries", ()) or ()
-        refs = []
+        """Turn one source outcome's entries into scheduler refs.
+
+        - Retained origins (whitelist/hls) are never probed: they are emitted
+          into the aggregator as invalid (not-newly-validated) items.
+        - Non-retained entries pass the blacklist (keyword + nested pass with
+          the shared per-run cache) before being registered; dropped entries
+          are never registered or emitted.
+        """
+        entries = list(getattr(outcome, "entries", ()) or ())
+        if not entries:
+            return 0
+
+        # 1. Retained origins: emit without probing, no blacklist needed.
+        candidates = []
         for entry in entries:
             url = getattr(entry, "url", None)
             category = getattr(entry, "category", None)
@@ -650,10 +705,34 @@ class UpdateSource:
                 continue
             origin = getattr(entry, "origin", None) or "subscribe"
             if origin in retain_origin:
-                # Whitelist/hls URLs are never probed; they are served from base data.
+                self._emit_retained_entry(entry, origin)
                 continue
-            if self.blacklist and check_url_by_keywords(url, self.blacklist):
+            candidates.append(entry)
+
+        if not candidates:
+            return 0
+
+        # 2. Keyword blacklist first, then nested pass on remaining entries.
+        if self.blacklist:
+            keyword_ok = []
+            for entry in candidates:
+                url = getattr(entry, "url", None)
+                if url and check_url_by_keywords(url, self.blacklist):
+                    continue
+                keyword_ok.append(entry)
+            candidates = keyword_ok
+            if not candidates:
+                return 0
+            candidates = self._filter_outcome_entries_nested(candidates)
+
+        refs = []
+        for entry in candidates:
+            url = getattr(entry, "url", None)
+            category = getattr(entry, "category", None)
+            name = getattr(entry, "name", None)
+            if not url or not category or not name:
                 continue
+            origin = getattr(entry, "origin", None) or "subscribe"
             headers = getattr(entry, "headers", None) or None
             key = unit_key(url, headers)
             host = get_url_host(url)
@@ -680,6 +759,7 @@ class UpdateSource:
             return 0
         scheduler.add_refs(refs)
         self._scan_registered += len(refs)
+        self._bump_refs_version()
         return len(refs)
 
     def _source_mark_disabled(self, source_url, reason):
@@ -774,6 +854,8 @@ class UpdateSource:
                 logger.debug("Aggregator add failed for %s / %s", cate, name, exc_info=True)
             self._scan_results.setdefault(cate, {}).setdefault(name, []).append(merged)
 
+        # One scheduler result callback == one completed unit (probe
+        # outcome); fan-out to several channels must not inflate this count.
         self._scan_completed += 1
         try:
             status.set_current_item(
@@ -816,9 +898,135 @@ class UpdateSource:
         except Exception:
             pass
 
+    def _emit_retained_entry(self, entry, origin: str) -> None:
+        """Emit a retained-origin (whitelist/hls) source entry without probing.
+
+        Retained origins bypass the speed test but must still reach the
+        aggregator/output.  Invalid (``is_valid=False``) so flush counters do
+        not treat it as a newly validated result.
+        """
+        aggregator = self.aggregator
+        if aggregator is None:
+            return
+        url = getattr(entry, "url", None)
+        category = getattr(entry, "category", None)
+        name = getattr(entry, "name", None)
+        if not url or not category or not name:
+            return
+        headers = getattr(entry, "headers", None) or None
+        host = get_url_host(url)
+        extra_info = getattr(entry, "extra_info", "") or ""
+        # Normalise the same fields probe outcomes carry so downstream
+        # filters/sorters handle retained entries identically.
+        meta = {
+            "url": url,
+            "headers": headers,
+            "origin": origin,
+            "extra_info": extra_info,
+            "host": host,
+            "ipv_type": fast_get_ipv_type(host),
+            "speed": 0.0,
+            "delay": -1,
+            "resolution": "None",
+            "source": getattr(entry, "source", None) or None,
+        }
+        try:
+            aggregator.add_item(category, name, meta, is_last=False, is_valid=False)
+        except Exception:
+            logger.debug("Aggregator add failed for retained entry %s / %s", category, name, exc_info=True)
+            return
+        self._scan_channels.add((category, name))
+
+    def _filter_outcome_entries_nested(self, entries) -> list:
+        """Nested-blacklist pass over non-retained streamed entries.
+
+        Uses a tiny temp channel-data dict per outcome with the shared
+        per-run verdict cache/lock so URLs already judged are not re-fetched.
+        Returns only entries still present after filtering.
+        """
+        if not entries:
+            return []
+        if not self.blacklist:
+            return list(entries)
+        temp = {}
+        retained = []
+        for idx, entry in enumerate(entries):
+            url = getattr(entry, "url", None)
+            category = getattr(entry, "category", None)
+            name = getattr(entry, "name", None)
+            if not url or not category or not name:
+                continue
+            origin = getattr(entry, "origin", None) or "subscribe"
+            if origin in retain_origin:
+                retained.append(entry)
+                continue
+            temp.setdefault(category, {}).setdefault(name, []).append({
+                "url": url,
+                "headers": getattr(entry, "headers", None) or None,
+                "origin": origin,
+                "__entry_index": idx,
+            })
+        if temp:
+            try:
+                filter_channel_data_nested_blacklist(
+                    temp,
+                    self.blacklist,
+                    self._make_blacklist_fetch(),
+                    retain_origin=retain_origin,
+                    cache=self.nested_blacklist_cache,
+                    cache_lock=self.nested_blacklist_lock,
+                    show_progress=False,
+                )
+            except Exception:
+                logger.debug("Nested blacklist pass over streamed entries failed", exc_info=True)
+        kept_indices = set()
+        for names in temp.values():
+            for info_list in names.values():
+                for info in info_list:
+                    idx = info.get("__entry_index")
+                    if idx is not None:
+                        kept_indices.add(idx)
+                    elif info.get("url") is not None:
+                        # Filter may replace entries; match by url.
+                        for j, entry in enumerate(entries):
+                            if getattr(entry, "url", None) == info.get("url"):
+                                kept_indices.add(j)
+                                break
+        # Retained entries keep their position without being probed/filtered.
+        for j, entry in enumerate(entries):
+            origin = getattr(entry, "origin", None) or "subscribe"
+            if origin in retain_origin:
+                kept_indices.add(j)
+        return [entry for j, entry in enumerate(entries) if j in kept_indices]
+
+    async def _scan_pipeline_fallback_no_store(self, stop_event: asyncio.Event):
+        """Degraded path when no scan store/scheduler can be created.
+
+        Pushes base/local channel data straight to the aggregator (no probing,
+        no persistence) so output still renders instead of crashing.
+        """
+        for cate, channels in self.channel_data.items():
+            for name, info_list in channels.items():
+                for info in info_list:
+                    if self.aggregator is not None:
+                        try:
+                            self.aggregator.add_item(cate, name, info, is_last=False, is_valid=False)
+                        except Exception:
+                            logger.debug("Fallback aggregator add failed", exc_info=True)
+        if self.aggregator is not None:
+            self.aggregator.is_last = True
+        self._update_scan_status(final=True)
+        return self._scan_results
+
     async def _scan_pipeline(self, subscribe_entries: list, stop_event: asyncio.Event):
         """Overlap source discovery with scanning through the central scheduler."""
         store = self.scan_store
+        if store is None:
+            logger.warning(
+                "No scan store available (in-memory fallback unavailable); "
+                "continuing with non-persistent base results only"
+            )
+            return await self._scan_pipeline_fallback_no_store(stop_event)
         scheduler = self._create_scheduler(store, stop_event)
         health_manager = self._create_health_manager(store) if store is not None else None
 
@@ -829,6 +1037,7 @@ class UpdateSource:
         self._scan_registered = 0
         self._scan_completed = 0
         self._scan_probed = 0
+        self._refs_version = getattr(self, "_refs_version", 0) + 1
 
         local_refs = self._collect_local_refs()
         if local_refs:
@@ -877,9 +1086,13 @@ class UpdateSource:
                 logger.debug("Scheduler stop failed", exc_info=True)
 
         watcher_task = asyncio.create_task(stop_watcher())
+        stop_wait_task = asyncio.create_task(stop_event.wait())
 
         try:
             while True:
+                if stop_event.is_set():
+                    break
+                seen_version = self._refs_version
                 report = await scheduler.run(until_idle=True)
                 self._scan_probed += int(getattr(report, "probed", 0) or 0)
                 self._scan_total = max(
@@ -896,31 +1109,46 @@ class UpdateSource:
                 )
                 if stop_event.is_set():
                     break
-                if producer_task is None or producer_task.done():
+                if self._refs_version != seen_version:
+                    # New refs arrived while the scheduler was running.
+                    continue
+                if producer_task is None:
+                    break
+                if producer_task.done():
+                    # Producer finished and its refs were all registered and
+                    # run at least once; scheduler is idle now.
                     break
                 # Scheduler went idle before all sources arrived: wait for new
-                # refs (or the producer finishing) instead of busy-looping.
+                # refs, producer completion or stop_event.  Clear the event
+                # only after re-checking refs_version so a ref registered in
+                # the gap between run() returning and clear() is never lost.
                 new_refs.clear()
+                if self._refs_version != seen_version:
+                    continue
                 wake_task = asyncio.create_task(new_refs.wait())
                 try:
                     await asyncio.wait(
-                        {wake_task, producer_task},
+                        {wake_task, producer_task, stop_wait_task},
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 finally:
                     if not wake_task.done():
                         wake_task.cancel()
                         await asyncio.gather(wake_task, return_exceptions=True)
+                if stop_event.is_set():
+                    break
         finally:
-            watcher_task.cancel()
-            await asyncio.gather(watcher_task, return_exceptions=True)
+            for task in (watcher_task, stop_wait_task):
+                task.cancel()
+            await asyncio.gather(watcher_task, stop_wait_task, return_exceptions=True)
             if producer_task is not None and not producer_task.done():
                 producer_task.cancel()
                 await asyncio.gather(producer_task, return_exceptions=True)
 
         for cate, name in sorted(self._scan_channels):
             try:
-                self.aggregator.mark_channel_complete(cate, name)
+                if self.aggregator is not None:
+                    self.aggregator.mark_channel_complete(cate, name)
             except Exception:
                 pass
 
@@ -1036,6 +1264,75 @@ class UpdateSource:
             )
 
     # ----------------------------
+    # pipeline cleanup (idempotent)
+    # ----------------------------
+    async def _cleanup_pipeline(self):
+        """Idempotently stop the aggregator, checkpoint state and close the store.
+
+        Safe to call from the inner finalizer and from outer cancellation /
+        exception handlers: each step is independently guarded so a failure
+        (e.g. ``_save_cache`` raising) never skips closing the scan store or
+        cancelling a running aggregator task.  If cleanup itself is interrupted
+        (e.g. a second cancellation) the done flag is reset so the outer
+        handler retries the remaining steps.
+        """
+        if getattr(self, "_pipeline_cleanup_done", False):
+            return
+        self._pipeline_cleanup_done = True
+        try:
+            # 1. Stop/cancel the aggregator task (always, even if stop/flush fails).
+            final_result = getattr(self, "_last_final_result", None) or {}
+            aggregator = self.aggregator
+            if aggregator is not None:
+                task = getattr(aggregator, "_task", None)
+                try:
+                    result = await self._stop_aggregator()
+                    if isinstance(result, dict) and result:
+                        final_result = result
+                except BaseException:
+                    # Canceled while stopping or stop() failed: fall back to
+                    # the last in-memory result, then always cancel/join the
+                    # background task so no aggregator work outlives the store.
+                    try:
+                        result = getattr(aggregator, "result", {}) or {}
+                        if result:
+                            final_result = result
+                    except Exception:
+                        pass
+                    self.aggregator = None
+                finally:
+                    self.aggregator = None
+                    task = getattr(aggregator, "_task", None) or task
+                    if task is not None and not task.done():
+                        task.cancel()
+                        try:
+                            await asyncio.gather(task, return_exceptions=True)
+                        except BaseException:
+                            pass
+
+            # 2. Cache/frozen persistence are independent best-effort saves;
+            # the store close below always runs in ``finally``.
+            try:
+                if config.open_history:
+                    try:
+                        self._save_cache(final_result)
+                    except Exception:
+                        logger.exception("Saving cache failed during cleanup")
+                    try:
+                        frozen.save(constants.frozen_path)
+                    except Exception:
+                        logger.exception("Saving frozen state failed during cleanup")
+            finally:
+                # 3. Always close the scan store last.
+                try:
+                    self._close_scan_store()
+                except Exception:
+                    logger.exception("Closing scan store failed during cleanup")
+        except BaseException:
+            self._pipeline_cleanup_done = False
+            raise
+
+    # ----------------------------
     # main flow
     # ----------------------------
     async def main(self, stop_event: asyncio.Event | None = None):
@@ -1044,6 +1341,8 @@ class UpdateSource:
             stop_event = asyncio.Event()
         self.stop_event = stop_event
         stopped_gracefully = False
+        self._pipeline_cleanup_done = False
+        self._last_final_result = None
         try:
             main_start_time = time()
 
@@ -1162,19 +1461,19 @@ class UpdateSource:
                         logger.debug("final re-sort flush failed", exc_info=True)
                 # Low-priority deep probe runs only after base results have
                 # already been written, so it can never delay them.
-                if config.open_speed_test and not stopped_gracefully:
-                    await self._deep_probe_finalists()
-                    if self.aggregator:
-                        try:
-                            await self.aggregator.flush_once(force=True)
-                        except Exception:
-                            logger.debug("post deep-probe flush failed", exc_info=True)
-                final_result = await self._stop_aggregator()
-                if config.open_history:
-                    self._save_cache(final_result)
-                    frozen.save(constants.frozen_path)
-                    logger.debug("Cache and frozen state saved")
-                self._close_scan_store()
+                try:
+                    if config.open_speed_test and not stopped_gracefully:
+                        await self._deep_probe_finalists()
+                        if self.aggregator:
+                            try:
+                                await self.aggregator.flush_once(force=True)
+                            except Exception:
+                                logger.debug("post deep-probe flush failed", exc_info=True)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.debug("Deep probe finalist pass failed", exc_info=True)
+                await self._cleanup_pipeline()
 
             total_elapsed = time() - main_start_time
             if stopped_gracefully:
@@ -1197,11 +1496,13 @@ class UpdateSource:
 
         except asyncio.exceptions.CancelledError:
             logger.warning(t("msg.update_cancelled"))
-            self._close_scan_store()
+            await self._cleanup_pipeline()
             status.set_error("update cancelled")
+            logger.debug("CancelledError after cleanup; propagating")
+            raise
         except Exception:
             logger.exception("Update pipeline crashed with unhandled exception")
-            self._close_scan_store()
+            await self._cleanup_pipeline()
             status.set_error("unhandled pipeline exception")
 
     # ----------------------------
