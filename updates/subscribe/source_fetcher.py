@@ -566,7 +566,17 @@ async def stream_source_entries(
     Cancellation cancels every in-flight child fetch and re-raises
     ``CancelledError`` without leaving pending tasks behind.
     """
-    source_list = list(sources)
+    # Deduplicate source URLs before claiming: duplicate entries for the same
+    # active source would otherwise let a direct caller (or repeated config
+    # line) claim a probe twice, bypassing single-flight/yield accounting.
+    source_list = []
+    seen_sources: set[str] = set()
+    for entry in sources:
+        source = _source_url(entry)
+        if source in seen_sources:
+            continue
+        seen_sources.add(source)
+        source_list.append(entry)
     if not source_list:
         return
 
@@ -664,7 +674,17 @@ async def stream_available_sources(
     * Cancellation releases only the in-flight probe claims without recording
       an outcome (no penalty) and re-raises ``CancelledError``.
     """
-    source_list = list(sources)
+    # Deduplicate source URLs before claiming: duplicate entries for the same
+    # active source would otherwise let a direct caller (or repeated config
+    # line) claim a probe twice, bypassing single-flight/yield accounting.
+    source_list = []
+    seen_sources: set[str] = set()
+    for entry in sources:
+        source = _source_url(entry)
+        if source in seen_sources:
+            continue
+        seen_sources.add(source)
+        source_list.append(entry)
     if not source_list:
         return
 

@@ -460,6 +460,7 @@ async def process_subscribe_source(
     make_nested_fetch=None,
     retain_origin=(),
     progress_callback=None,
+    allow_disable_file=True,
 ):
     """Process one subscribe source end-to-end: fetch → blacklist → speed test → aggregator.
 
@@ -815,6 +816,7 @@ async def get_channels_by_subscribe_urls(
         whitelist=None,
         callback=None,
         epg_urls_out=None,
+        allow_disable_file=True,
 ):
     """
     Get the channels by subscribe urls
@@ -856,6 +858,9 @@ async def get_channels_by_subscribe_urls(
     open_unmatch_category = config.open_unmatch_category
     open_auto_disable_source = config.open_auto_disable_source
     open_subscribe_epg = config.open_subscribe_epg
+    # The update pipeline never mutates config/subscribe.txt; legacy direct
+    # callers may still opt into file auto-disable.
+    allow_disable_file = bool(allow_disable_file)
     disabled_urls = set()
     disabled_lock = Lock()
     discovered_epg_urls = set()
@@ -866,6 +871,12 @@ async def get_channels_by_subscribe_urls(
 
     def _mark_disabled(source_url: str, reason: str):
         if not open_auto_disable_source or not source_url:
+            return
+        if not allow_disable_file:
+            logger.warning(
+                t("msg.auto_disable_source").format(name=mode_name, url=source_url, reason=reason)
+                + " (auto-disable file edit skipped in pipeline)"
+            )
             return
         with disabled_lock:
             disabled_urls.add(source_url)
@@ -910,7 +921,7 @@ async def get_channels_by_subscribe_urls(
         pbar.close()
         active_count = len(urls)
         disabled_count = 0
-        if disabled_urls:
+        if disabled_urls and allow_disable_file:
             counts = disable_urls_in_file(constants.subscribe_path, disabled_urls)
             active_count = counts["active"]
             disabled_count = counts["disabled"]

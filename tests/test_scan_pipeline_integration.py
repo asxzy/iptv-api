@@ -237,6 +237,7 @@ def isolate(monkeypatch, tmp_path):
     monkeypatch.setattr(frozen, "_frozen", {})
     monkeypatch.setattr(frozen, "_bound_store", None)
     monkeypatch.setattr(frozen, "_store_frozen", set())
+    monkeypatch.setattr(frozen, "_bound_pre_frozen", None)
 
     ps.status.reset()
     yield
@@ -513,7 +514,6 @@ async def test_no_per_source_speed_test_calls_in_main(tmp_path, monkeypatch):
     # Legacy functions remain importable/unchanged.
     assert callable(main_mod.process_subscribe_source)
     assert callable(main_mod.test_speed)
-    assert callable(main_mod.disable_urls_in_file)
 
 
 # ---------------------------------------------------------------------------
@@ -532,11 +532,15 @@ async def test_source_failure_quarantines_without_editing_subscribe_file(tmp_pat
     write_local(tmp_path, "")
 
     disable_calls = []
-    monkeypatch.setattr(
-        main_mod,
-        "disable_urls_in_file",
-        lambda *a, **k: disable_calls.append((a, k)) or {"active": 0, "disabled": 0},
-    )
+    import updates.subscribe.request as subscribe_request_mod
+    import updates.epg.request as epg_request_mod
+
+    def _record_disable(*a, **k):
+        disable_calls.append((a, k))
+        return {"active": 0, "disabled": 0}
+
+    monkeypatch.setattr(subscribe_request_mod, "disable_urls_in_file", _record_disable)
+    monkeypatch.setattr(epg_request_mod, "disable_urls_in_file", _record_disable)
 
     async def prober(url, headers=None, **kwargs):
         return ok_outcome(url)
@@ -951,7 +955,6 @@ def test_update_source_attributes_and_imports_preserved():
         assert hasattr(us, attr), f"missing UpdateSource.{attr}"
     assert callable(main_mod.process_subscribe_source)
     assert callable(main_mod.test_speed)
-    assert callable(main_mod.disable_urls_in_file)
     assert hasattr(us, "scan_store") and hasattr(us, "scan_prober")
 
 
@@ -1074,3 +1077,130 @@ async def test_default_prober_wiring_calls_probe_url_structured(tmp_path, monkey
     assert captured["filter_resolution"] is True
     assert probed_scheduler.schedulers, "scheduler factory should have been used"
     assert probed_scheduler.schedulers[0].urls_limit == 0
+
+
+# ---------------------------------------------------------------------------
+# 13. M3: pipeline never mutates config files with open_auto_disable_source
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_pipeline_never_mutates_subscribe_or_epg_files_with_auto_disable(
+    tmp_path, monkeypatch
+):
+    subscribe_path = tmp_path / "subscribe.txt"
+    epg_path = tmp_path / "epg.txt"
+    subscribe_path.write_text(
+        "# comment\nhttp://failing-src.example/list.txt\nhttp://good-src.example/list.txt\n",
+        encoding="utf-8",
+    )
+    epg_path.write_text(
+        "# comment\nhttp://failing-epg.example/epg.xml\n",
+        encoding="utf-8",
+    )
+    before_subscribe = subscribe_path.read_bytes()
+    before_epg = epg_path.read_bytes()
+
+    _patch_config(monkeypatch, "open_auto_disable_source", True)
+    _patch_config(monkeypatch, "open_method", {"subscribe": True, "epg": True, "local": True})
+    _patch_config(monkeypatch, "open_subscribe", True)
+    _patch_config(monkeypatch, "open_epg", True)
+    write_local(tmp_path, "")
+    (tmp_path / "demo.txt").write_text("News,#genre#\nCCTV-1,\n", encoding="utf-8")
+
+    import updates.subscribe.request as subscribe_request_mod
+    import updates.epg.request as epg_request_mod
+
+    disable_calls = []
+
+    def _record(*a, **k):
+        disable_calls.append((a, k))
+        return {"active": 0, "disabled": 0}
+
+    monkeypatch.setattr(subscribe_request_mod, "disable_urls_in_file", _record)
+    monkeypatch.setattr(epg_request_mod, "disable_urls_in_file", _record)
+
+    # Make real get_epg request path fail (transport error) without network.
+    class _FailingSession:
+        def get(self, *a, **k):
+            raise ConnectionError("epg down")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(epg_request_mod, "Session", lambda: _FailingSession())
+
+    from utils.scan.source_health import SourceHealthManager
+    from updates.subscribe.source_fetcher import stream_available_sources
+
+    async def fetch_fn(source_entry):
+        url = source_entry["url"] if isinstance(source_entry, dict) else source_entry
+        if "failing" in url:
+            raise ConnectionError("connection reset")
+        return {"CCTV-1": [{"url": "http://cdn.ok/1.ts"}]}
+
+    async def prober(url, headers=None, **kwargs):
+        return ok_outcome(url)
+
+    us = main_mod.UpdateSource()
+    us.ipv6_support = True
+    us.scan_clock = lambda: 10_000.0
+    store = ScanStateStore(str(tmp_path / "scan_state.db"), clock=us.scan_clock)
+    us.scan_store = store
+    us.scan_prober = prober
+    agg = FakeAggregator()
+    us._test_agg = agg
+
+    async def source_stream(entries, health_manager, **kwargs):
+        async for outcome in stream_available_sources(
+            entries, health_manager, fetch_fn=fetch_fn,
+            mark_disabled=kwargs.get("mark_disabled"),
+            open_unmatch_category=False,
+        ):
+            yield outcome
+
+    us.source_fetcher = source_stream
+
+    async def _start(cache):
+        us.aggregator = agg
+
+    us._start_aggregator = _start
+    await us.main()
+
+    assert subscribe_path.read_bytes() == before_subscribe
+    assert epg_path.read_bytes() == before_epg
+    assert disable_calls == []
+
+    reopened = ScanStateStore(str(tmp_path / "scan_state.db"), clock=lambda: 10_000.0)
+    try:
+        health = reopened.get_source("http://failing-src.example/list.txt")
+        assert health is not None and health.state == "quarantined"
+    finally:
+        reopened.close()
+
+
+def test_fetch_epg_and_subscribe_pass_allow_disable_file_false(monkeypatch, tmp_path):
+    import asyncio
+
+    captured = {}
+
+    async def fake_get_epg(names=None, callback=None, extra_entries=None, allow_disable_file=True):
+        captured["epg"] = allow_disable_file
+        return {}
+
+    async def fake_get_channels(urls, names=None, whitelist=None, callback=None,
+                                epg_urls_out=None, allow_disable_file=True):
+        captured["subscribe"] = allow_disable_file
+        return {}
+
+    monkeypatch.setattr(main_mod, "get_epg", fake_get_epg)
+    monkeypatch.setattr(main_mod, "get_channels_by_subscribe_urls", fake_get_channels)
+    source = tmp_path / "subscribe.txt"
+    source.write_text("http://src.example/list.txt\n", encoding="utf-8")
+    monkeypatch.setattr(constants, "subscribe_path", str(source))
+
+    us = main_mod.UpdateSource()
+    asyncio.run(us._fetch_epg(["CCTV-1"]))
+    asyncio.run(us._fetch_subscribe(["CCTV-1"]))
+    assert captured["epg"] is False
+    assert captured["subscribe"] is False
