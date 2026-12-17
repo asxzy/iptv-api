@@ -1491,7 +1491,12 @@ def count_disabled_urls(path: str) -> int:
     return disabled_count
 
 
-def reenable_expired_disabled_urls(path: str, cooldown_hours: float, now=None) -> int:
+def reenable_expired_disabled_urls(
+        path: str,
+        cooldown_hours: float,
+        now=None,
+        retry_after_lookup=None,
+) -> int:
     """Uncomment auto-disabled subscribe sources whose cooldown has elapsed so they
     get re-fetched/re-tested. Only lines carrying the auto-disabled marker are
     touched — the user's own comments are left exactly as-is. Returns the count
@@ -1499,11 +1504,23 @@ def reenable_expired_disabled_urls(path: str, cooldown_hours: float, now=None) -
 
     This is what makes source disabling recoverable: a source knocked out by a
     transient fetch failure comes back on its own after `cooldown_hours`.
+
+    When ``retry_after_lookup`` is supplied (callable(url) -> epoch int | None),
+    the source-health retry timestamp takes precedence over the marker+cooldown
+    arithmetic: a source is re-enabled only once ``now >= retry_after``. When the
+    lookup has no record for a url (None), the marker timestamp + cooldown check
+    is used as the fallback, preserving the original behaviour.
     """
     real_path = get_real_path(resource_path(path))
     if not os.path.exists(real_path):
         return 0
     now = now or datetime.datetime.now()
+    if isinstance(now, (int, float)):
+        now_dt = datetime.datetime.fromtimestamp(now)
+        now_ts = int(now)
+    else:
+        now_dt = now
+        now_ts = int(now.timestamp())
 
     with open(real_path, "r", encoding="utf-8") as f:
         lines = f.readlines()
@@ -1519,11 +1536,21 @@ def reenable_expired_disabled_urls(path: str, cooldown_hours: float, now=None) -
             parsed = _parse_auto_disabled(stripped.lstrip("#").strip())
             if parsed:
                 ts_str, url = parsed
-                try:
-                    ts = datetime.datetime.strptime(ts_str, _AUTO_DISABLED_TS_FMT)
-                except ValueError:
-                    ts = None
-                if ts is not None and (now - ts).total_seconds() >= cooldown_hours * 3600:
+                retry_at = None
+                if retry_after_lookup is not None:
+                    try:
+                        retry_at = retry_after_lookup(url)
+                    except Exception:
+                        retry_at = None
+                if retry_at is not None:
+                    expired = now_ts >= int(retry_at)
+                else:
+                    try:
+                        ts = datetime.datetime.strptime(ts_str, _AUTO_DISABLED_TS_FMT)
+                    except ValueError:
+                        ts = None
+                    expired = ts is not None and (now_dt - ts).total_seconds() >= cooldown_hours * 3600
+                if expired:
                     indent = body[: len(body) - len(body.lstrip())]
                     out.append(f"{indent}{url}")
                     reenabled += 1

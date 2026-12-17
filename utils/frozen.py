@@ -4,67 +4,120 @@ import pickle
 import time
 from typing import Dict, Optional, Set
 
-MAX_BACKOFF = 24 * 3600
-BASE_BACKOFF = 60
+from utils.retry_policy import CONTENT, TRANSIENT, retry_delay
 
 _frozen: Dict[str, Dict] = {}
+
+_VALID_KINDS = (TRANSIENT, CONTENT)
 
 
 def _now_ts() -> int:
     return int(time.time())
 
 
-def mark_url_bad(url: str, initial: bool = False) -> None:
+def _resolve_now(now=None):
+    if now is None:
+        return _now_ts()
+    if isinstance(now, bool):
+        return _now_ts()
+    if isinstance(now, int):
+        return now
+    try:
+        value = float(now)
+    except (TypeError, ValueError):
+        return _now_ts()
+    return int(value) if value.is_integer() else value
+
+
+def _coerce_ts(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _coerce_optional_ts(value) -> Optional[int]:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_entry(entry) -> Optional[Dict]:
+    """Normalize a stored entry (current or legacy shape) into the rung state.
+
+    Legacy fields: ``bad_count`` -> ``failures``, ``frozen_until`` ->
+    ``retry_after``, ``last_bad`` -> ``last_failed_at``, ``last_good`` kept.
+    Returns None when the entry is not a mapping (malformed).
+    """
+    if not isinstance(entry, dict):
+        return None
+    raw_failures = entry.get("failures", entry.get("bad_count", 0))
+    try:
+        failures = max(0, int(raw_failures))
+    except (TypeError, ValueError):
+        failures = 0
+    kind = entry.get("kind")
+    if kind not in _VALID_KINDS:
+        kind = TRANSIENT
+    raw_last_failed = entry.get("last_failed_at", entry.get("last_bad", 0))
+    raw_retry_after = entry.get("retry_after", entry.get("frozen_until"))
+    return {
+        "failures": failures,
+        "kind": kind,
+        "last_failed_at": _coerce_ts(raw_last_failed, 0),
+        "retry_after": _coerce_optional_ts(raw_retry_after),
+        "last_good": _coerce_ts(entry.get("last_good", 0), 0),
+    }
+
+
+def mark_url_bad(url: str, kind: str = TRANSIENT, now=None) -> None:
     if not url:
         return
-    meta = _frozen.setdefault(url, {"bad_count": 0, "last_bad": 0, "last_good": 0, "frozen_until": None})
-    if initial:
-        meta["bad_count"] = max(meta["bad_count"], 3)
-    meta["bad_count"] += 1
-    meta["last_bad"] = _now_ts()
-    backoff = min(MAX_BACKOFF, (2 ** meta["bad_count"]) * BASE_BACKOFF)
-    meta["frozen_until"] = _now_ts() + backoff
+    now_ts = _resolve_now(now)
+    existing = _normalize_entry(_frozen.get(url))
+    failures = (existing["failures"] if existing else 0) + 1
+    if kind not in _VALID_KINDS:
+        kind = TRANSIENT
+    _frozen[url] = {
+        "failures": failures,
+        "kind": kind,
+        "last_failed_at": now_ts,
+        "retry_after": now_ts + retry_delay(failures, kind, scope="url"),
+        "last_good": existing["last_good"] if existing else 0,
+    }
 
 
-def mark_url_good(url: str) -> None:
+def mark_url_good(url: str, now=None) -> None:
     if not url:
         return
-    meta = _frozen.get(url)
-    if not meta:
-        return
-    meta["last_good"] = _now_ts()
-    meta["bad_count"] = max(0, meta.get("bad_count", 0) - 1)
-    meta["frozen_until"] = None
-    if meta["bad_count"] == 0:
-        _frozen.pop(url, None)
+    # A success clears the ladder so the next failure starts at rung 1.
+    _frozen.pop(url, None)
 
 
-def is_url_frozen(url: str) -> bool:
+def is_url_frozen(url: str, now=None) -> bool:
     meta = _frozen.get(url)
     if not meta:
         return False
-    fu = meta.get("frozen_until")
-    if not fu:
+    retry_after = meta.get("retry_after")
+    if retry_after is None:
         return False
-    now = _now_ts()
-    if fu > now:
-        return True
-    meta["frozen_until"] = None
-    meta["bad_count"] = max(0, meta.get("bad_count", 0) - 1)
-    if meta["bad_count"] == 0:
-        _frozen.pop(url, None)
-    return False
+    now_ts = _resolve_now(now)
+    # Read-only: an expired window keeps the failure rung for the next failure.
+    return now_ts < retry_after
 
 
-def get_current_frozen_set() -> Set[str]:
-    now = _now_ts()
+def get_current_frozen_set(now=None) -> Set[str]:
+    now_ts = _resolve_now(now)
     res = set()
     for url, meta in list(_frozen.items()):
-        fu = meta.get("frozen_until")
-        if fu and fu > now:
+        if not isinstance(meta, dict):
+            continue
+        retry_after = meta.get("retry_after")
+        if retry_after is not None and now_ts < retry_after:
             res.add(url)
-        else:
-            is_url_frozen(url)
     return res
 
 
@@ -76,8 +129,11 @@ def load(path: Optional[str]) -> None:
             data = pickle.load(f)
             if isinstance(data, dict):
                 for k, v in data.items():
-                    if k not in _frozen:
-                        _frozen[k] = v
+                    if not isinstance(k, str) or k in _frozen:
+                        continue
+                    normalized = _normalize_entry(v)
+                    if normalized is not None:
+                        _frozen[k] = normalized
     except Exception:
         pass
 

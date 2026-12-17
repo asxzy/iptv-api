@@ -12,10 +12,12 @@ from requests import Session
 from tqdm.asyncio import tqdm_asyncio
 
 import utils.constants as constants
+import utils.source_health as source_health
 from utils.channel import format_channel_name
 from utils.config import config
 from utils.i18n import t
 from utils.retry import retry_func
+from utils.retry_policy import CONTENT, classify_exception
 from utils.tools import (
     get_pbar_remaining,
     opencc_t2s,
@@ -25,6 +27,7 @@ from utils.tools import (
     get_subscribe_entries,
     count_disabled_urls,
     disable_urls_in_file,
+    reenable_expired_disabled_urls,
     get_logger,
 )
 
@@ -112,6 +115,16 @@ def _epg_dedup_key(url) -> str:
 
 async def get_epg(names=None, callback=None, extra_entries=None):
     normalized_names = {format_channel_name(name) for name in (names or []) if name}
+    # Auto-recover sources knocked out by an earlier failure before reading the
+    # entry list: the health ladder (or, lacking a record, the marker cooldown)
+    # decides when a disabled EPG source comes back.
+    reenabled = reenable_expired_disabled_urls(
+        constants.epg_path,
+        constants.subscribe_disable_cooldown_hours,
+        retry_after_lookup=source_health.get_retry_after,
+    )
+    if reenabled:
+        logger.info("Re-enabled %d auto-disabled EPG source(s) for retest", reenabled)
     whitelist_entries, default_entries = get_subscribe_entries(constants.epg_path)
     configured_entries = whitelist_entries + default_entries
     discovered_entries = []
@@ -182,32 +195,43 @@ async def get_epg(names=None, callback=None, extra_entries=None):
                 )
             except Exception as e:
                 logger.error("EPG request failed: %s", e)
+                source_health.record_failure(source_url, classify_exception(e))
                 disable_reason = t("msg.auto_disable_request_failed")
             if response:
                 content = _normalize_epg_content(response.content, request_url=request_url, response=response)
                 if content:
                     channels, programmes = parse_epg(content)
-                    entry_matched = False
-                    for channel_id, display_name in channels.items():
-                        display_name = format_channel_name(display_name)
-                        if not open_unmatch_category and normalized_names and display_name not in normalized_names:
-                            continue
-                        entry_matched = True
-                        if channel_id not in all_result_verify and display_name not in all_result_verify:
-                            with result_lock:
-                                if channel_id not in all_result_verify and display_name not in all_result_verify:
-                                    if not channel_id.isdigit():
-                                        all_result_verify.add(channel_id)
-                                    all_result_verify.add(display_name)
-                                    result[display_name] = programmes[channel_id]
-                    if not entry_matched and not disable_reason:
-                        disable_reason = t("msg.auto_disable_no_match")
+                    if channels:
+                        # Valid, parseable XML: the source is healthy regardless of
+                        # whether any channel matches the template. Matching is
+                        # relative to source_file, which changes over time, so a
+                        # no-match must never be treated as an unhealthy source.
+                        source_health.record_success(source_url)
+                        for channel_id, display_name in channels.items():
+                            display_name = format_channel_name(display_name)
+                            if not open_unmatch_category and normalized_names and display_name not in normalized_names:
+                                continue
+                            if channel_id not in all_result_verify and display_name not in all_result_verify:
+                                with result_lock:
+                                    if channel_id not in all_result_verify and display_name not in all_result_verify:
+                                        if not channel_id.isdigit():
+                                            all_result_verify.add(channel_id)
+                                        all_result_verify.add(display_name)
+                                        result[display_name] = programmes[channel_id]
+                    else:
+                        # Unparseable/empty XML: a real content failure.
+                        source_health.record_failure(source_url, CONTENT)
+                        if not disable_reason:
+                            disable_reason = t("msg.auto_disable_empty_content")
                 elif not disable_reason:
+                    source_health.record_failure(source_url, CONTENT)
                     disable_reason = t("msg.auto_disable_empty_content")
             elif not disable_reason:
+                source_health.record_failure(source_url, CONTENT)
                 disable_reason = t("msg.auto_disable_request_failed")
         except Exception as e:
             logger.error(t("msg.error_name_info").format(name=request_url, info=e))
+            source_health.record_failure(source_url, classify_exception(e))
             if not disable_reason:
                 disable_reason = t("msg.auto_disable_request_failed")
         finally:

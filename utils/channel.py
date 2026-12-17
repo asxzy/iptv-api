@@ -17,6 +17,7 @@ from utils.config import config
 from utils.db import sync_result_data
 from utils.ffmpeg import check_ffmpeg_installed_status
 from utils.frozen import is_url_frozen, mark_url_bad, mark_url_good
+from utils.retry_policy import CONTENT, TRANSIENT, classify_exception
 from utils.i18n import t
 from utils.ip_checker import IPChecker
 from utils.processing_status import status
@@ -175,17 +176,47 @@ def format_channel_data(url: str, origin: OriginType) -> ChannelData:
     }
 
 
+def classify_channel_failure(info) -> str | None:
+    """
+    Classify a speed-test result as freeze-worthy failure kind, or None.
+
+    - delay == -1 (timeout/protocol/transport failure) -> TRANSIENT
+    - valid delay but speed == 0 (clean but unusable content) -> CONTENT
+    - Low resolution / low speed are quality filters, not freeze conditions.
+    """
+    if not info:
+        return None
+    delay = info.get("delay")
+    if delay == -1:
+        return TRANSIENT
+    if (info.get("speed") or 0) == 0:
+        return CONTENT
+    return None
+
+
 def check_channel_need_frozen(info) -> bool:
     """
     Check if the channel need to be frozen
     """
-    delay = info.get("delay", 0)
-    if delay == -1 or info.get("speed", 0) == 0:
-        return True
-    if info.get("resolution"):
-        if get_resolution_value(info["resolution"]) < min_resolution_value:
-            return True
-    return False
+    return classify_channel_failure(info) is not None
+
+
+def apply_speed_result_health(info, result, now=None) -> dict:
+    """
+    Merge a speed-test result into channel info and update frozen URL health.
+
+    Internal ``failure_kind`` is stripped before the merged item is returned so
+    it never reaches grouped results, the aggregator callback, logs, or cache.
+    """
+    merged = {**(info or {}), **(result or {})}
+    failure_kind = merged.pop("failure_kind", None)
+    kind = failure_kind if failure_kind in (TRANSIENT, CONTENT) else classify_channel_failure(merged)
+    url = merged.get("url")
+    if kind is not None:
+        mark_url_bad(url, kind, now=now)
+    else:
+        mark_url_good(url, now=now)
+    return merged
 
 
 def get_channel_data_from_file(channels, file, whitelist_maps, blacklist,
@@ -359,7 +390,8 @@ def get_channel_items(whitelist_maps, blacklist) -> CategoryChannelData:
                     if info.get("origin") in retain_origin or check_url_by_keywords(info_url, blacklist):
                         continue
                     if check_channel_need_frozen(info):
-                        mark_url_bad(info_url, initial=True)
+                        # Skip unusable history for this run; never freeze
+                        # merely from loading the history cache.
                         continue
                 except Exception:
                     pass
@@ -959,13 +991,8 @@ async def test_speed(data, ipv6=False, callback=None, on_task_complete=None):
             grouped_results[cate] = {}
         if name not in grouped_results[cate]:
             grouped_results[cate][name] = []
-        merged = {**info, **result}
+        merged = apply_speed_result_health(info, result)
         grouped_results[cate][name].append(merged)
-
-        if check_channel_need_frozen(merged):
-            mark_url_bad(merged.get("url"))
-        else:
-            mark_url_good(merged.get("url"))
 
         is_valid = is_valid_speed_result(merged)
         reached_limit = False
@@ -1062,10 +1089,11 @@ async def test_speed(data, ipv6=False, callback=None, on_task_complete=None):
                             http_semaphore=http_semaphore,
                             probe_semaphore=probe_semaphore,
                         )
-                except TimeoutError:
-                    result = {}
-                except Exception:
-                    result = {}
+                except TimeoutError as e:
+                    # The per-URL budget expired: a transient transport failure.
+                    result = {"failure_kind": classify_exception(e)}
+                except Exception as e:
+                    result = {"failure_kind": classify_exception(e)}
                 handle_result(cate, name, info, result)
 
         workers = [

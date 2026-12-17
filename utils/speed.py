@@ -17,6 +17,7 @@ from utils.config import config
 from utils.ffmpeg import probe_url, ffmpeg_url
 from utils.i18n import t
 from utils.requests.tools import headers as request_headers
+from utils.retry_policy import CONTENT, TRANSIENT, classify_exception
 from utils.scoring import compute_score, is_sustainable
 from utils.tools import get_resolution_value
 from utils.types import TestResult, ChannelTestResult, TestResultCacheData
@@ -51,6 +52,10 @@ def _full_probe_enabled() -> bool:
     if config.open_full_probe:
         return True
     return config.open_history and os.path.exists(constants.cache_path)
+
+
+_FAILURE_KINDS = (TRANSIENT, CONTENT)
+
 m3u8_headers = ['application/x-mpegurl', 'application/vnd.apple.mpegurl', 'audio/mpegurl', 'audio/x-mpegurl']
 default_ipv6_delay = 0.1
 default_ipv6_resolution = "1920x1080"
@@ -119,6 +124,7 @@ async def get_speed_with_download(url: str, headers: dict = None, session: Any =
     start_time = time()
     delay = -1
     total_size = 0
+    failure_kind = None
     min_bytes = 64 * 1024
     last_sample_time = start_time
     last_sample_size = 0
@@ -134,7 +140,7 @@ async def get_speed_with_download(url: str, headers: dict = None, session: Any =
         async with _limit(semaphore):
             async with session.get(url, headers=headers, timeout=timeout) as response:
                 if response.status != 200:
-                    raise Exception("Invalid response")
+                    raise ValueError("Invalid response")
                 delay = int(round((time() - start_time) * 1000))
                 async for chunk in response.content.iter_any():
                     if chunk:
@@ -159,19 +165,22 @@ async def get_speed_with_download(url: str, headers: dict = None, session: Any =
                                     'size': total_size,
                                     'time': total_time,
                                 }
-    except:
-        pass
+    except Exception as e:
+        failure_kind = classify_exception(e)
     finally:
         if created_session:
             await session.close()
     total_time = time() - start_time
     speed_value = total_size / total_time / 1024 / 1024 if total_time > 0 else 0.0
-    return {
+    result = {
         'speed': speed_value,
         'delay': delay,
         'size': total_size,
         'time': total_time,
     }
+    if failure_kind:
+        result['failure_kind'] = failure_kind
+    return result
 
 
 async def get_headers(url: str, headers: dict = None, session: Any = None, timeout: int = 3,
@@ -214,12 +223,10 @@ async def get_url_content(url: str, headers: dict = None, session: Any = None,
                 if response.status == 200:
                     payload = await response.content.read(playlist_max_bytes + 1)
                     if len(payload) > playlist_max_bytes:
-                        raise Exception("Response too large")
+                        raise ValueError("Response too large")
                     content = payload.decode(response.charset or "utf-8", errors="replace")
                 else:
-                    raise Exception("Invalid response")
-    except:
-        pass
+                    raise ValueError("Invalid response")
     finally:
         if created_session:
             await session.close()
@@ -280,6 +287,7 @@ async def get_result(url: str, headers: dict = None, resolution: str = None,
     location = None
     segment_urls = []
     dur_by_url: dict[str, float] = {}
+    failure_kind = None
     try:
         url = quote(url, safe=':/?$&=@[]%').partition('$')[0]
         async with _session(session) as active_session:
@@ -287,8 +295,8 @@ async def get_result(url: str, headers: dict = None, resolution: str = None,
             location = res_headers.get('Location') if res_headers else None
             if location:
                 if redirects_remaining <= 0:
-                    raise Exception("Too many redirects")
-                info.update(await get_result(
+                    raise ValueError("Too many redirects")
+                nested = await get_result(
                     urljoin(url, location),
                     headers,
                     resolution,
@@ -298,7 +306,11 @@ async def get_result(url: str, headers: dict = None, resolution: str = None,
                     http_semaphore=http_semaphore,
                     probe_semaphore=probe_semaphore,
                     redirects_remaining=redirects_remaining - 1,
-                ))
+                )
+                nested_failure = nested.pop('failure_kind', None)
+                info.update(nested)
+                if nested_failure in _FAILURE_KINDS:
+                    failure_kind = nested_failure
             else:
                 should_parse_m3u8 = ".m3u8" in url.lower() or check_m3u8_valid(res_headers)
                 if should_parse_m3u8:
@@ -326,7 +338,7 @@ async def get_result(url: str, headers: dict = None, resolution: str = None,
                         if playlist_content:
                             media_playlist = m3u8.loads(playlist_content)
                             if open_filter_ad and is_ad_playlist(media_playlist, playlist_url):
-                                raise Exception("Ad source filtered")
+                                raise ValueError("Ad source filtered")
                             for segment in media_playlist.segments:
                                 seg_url = urljoin(playlist_url, segment.uri)
                                 segment_urls.append(seg_url)
@@ -334,18 +346,20 @@ async def get_result(url: str, headers: dict = None, resolution: str = None,
                                     dur_by_url[seg_url] = segment.duration
                     else:
                         if open_filter_ad and is_ad_playlist(m3u8_obj, url):
-                            raise Exception("Ad source filtered")
+                            raise ValueError("Ad source filtered")
                         for segment in segments:
                             seg_url = urljoin(url, segment.uri)
                             segment_urls.append(seg_url)
                             if segment.duration:
                                 dur_by_url[seg_url] = segment.duration
                     if not segment_urls:
-                        raise Exception("Segment urls not found")
+                        raise ValueError("Segment urls not found")
                 else:
                     res_info = await get_speed_with_download(
                         url, headers, active_session, timeout, semaphore=http_semaphore
                     )
+                    if res_info.get('failure_kind') in _FAILURE_KINDS:
+                        failure_kind = res_info['failure_kind']
                     info.update({'speed': res_info['speed'], 'delay': res_info['delay']})
                 if segment_urls:
                     sampled_segment_urls = segment_urls[-(segment_sample_limit + 1):-1]
@@ -366,6 +380,11 @@ async def get_result(url: str, headers: dict = None, resolution: str = None,
                         result for result in results
                         if isinstance(result, dict) and result.get('size') and result.get('time')
                     ]
+                    if not valid_results:
+                        for result in results:
+                            if isinstance(result, dict) and result.get('failure_kind') in _FAILURE_KINDS:
+                                failure_kind = result['failure_kind']
+                                break
                     total_size = sum(result['size'] for result in valid_results)
                     total_time = sum(result['time'] for result in valid_results)
                     info['speed'] = total_size / total_time / 1024 / 1024 if total_time > 0 else 0
@@ -420,8 +439,9 @@ async def get_result(url: str, headers: dict = None, resolution: str = None,
                                     info['speed'] = parsed_speed
                     except Exception:
                         pass
-    except:
-        pass
+    except Exception as e:
+        if failure_kind is None:
+            failure_kind = classify_exception(e)
     finally:
         probe_speed_threshold = min(
             [min_speed_value, *resolution_speed_map.values()],
@@ -453,7 +473,10 @@ async def get_result(url: str, headers: dict = None, resolution: str = None,
                         info['bitrate'] = probed.get('bitrate')
             except Exception:
                 pass
+    if failure_kind:
+        info['failure_kind'] = failure_kind
     return info
+
 
 async def get_delay_requests(url, timeout=speed_test_timeout, proxy=None):
     """
@@ -752,8 +775,8 @@ async def get_speed(data, headers=None, ipv6_proxy=None, filter_resolution=open_
                 ))
             if cache_key:
                 cache.setdefault(cache_key, []).append(result)
-    except Exception:
-        pass
+    except Exception as e:
+        result.setdefault("failure_kind", classify_exception(e))
     finally:
         if callback:
             callback()

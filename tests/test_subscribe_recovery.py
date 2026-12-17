@@ -75,3 +75,89 @@ def test_still_dead_source_refreshes_and_stays_skipped(tmp_path):
     # fresh stamp -> not immediately re-enabled again
     n = tools.reenable_expired_disabled_urls(p, cooldown_hours=24, now=t1 + datetime.timedelta(hours=1))
     assert n == 0
+
+
+def test_lookup_retry_timestamp_overrides_cooldown(tmp_path):
+    """When a health lookup returns a retry time, it decides re-enablement."""
+    p = str(tmp_path / "subscribe.txt")
+    url = "http://slow.com/x.m3u"
+    _write(p, f"{url}\n")
+    t0 = datetime.datetime(2026, 7, 14, 12, 0, 0)
+    tools.disable_urls_in_file(p, [url], now=t0)
+
+    # Health says "not until 48h after t0", even though the 24h cooldown elapsed.
+    retry_at = int(t0.timestamp()) + 48 * 3600
+    lookup = lambda u: retry_at if u == url else None
+    n = tools.reenable_expired_disabled_urls(
+        p, cooldown_hours=24, now=t0 + datetime.timedelta(hours=25), retry_after_lookup=lookup,
+    )
+    assert n == 0
+
+    n = tools.reenable_expired_disabled_urls(
+        p, cooldown_hours=24, now=retry_at, retry_after_lookup=lookup,
+    )
+    assert n == 1
+    active_urls = [e["url"] for lst in tools.get_subscribe_entries(p) for e in lst]
+    assert url in active_urls
+
+
+def test_lookup_none_falls_back_to_marker_cooldown(tmp_path):
+    """A lookup returning None for a url falls back to marker timestamp + cooldown."""
+    p = str(tmp_path / "subscribe.txt")
+    url = "http://nohealth.com/x.m3u"
+    _write(p, f"{url}\n")
+    t0 = datetime.datetime(2026, 7, 14, 12, 0, 0)
+    tools.disable_urls_in_file(p, [url], now=t0)
+
+    called = []
+    def lookup(u):
+        called.append(u)
+        return None
+
+    n = tools.reenable_expired_disabled_urls(
+        p, cooldown_hours=24, now=t0 + datetime.timedelta(hours=12), retry_after_lookup=lookup,
+    )
+    assert n == 0
+    assert called == [url]
+
+    n = tools.reenable_expired_disabled_urls(
+        p, cooldown_hours=24, now=t0 + datetime.timedelta(hours=25), retry_after_lookup=lookup,
+    )
+    assert n == 1
+
+
+def test_lookup_ignores_plain_user_comments(tmp_path):
+    """Lookup callback must never resurrect user comments or plain comments."""
+    p = str(tmp_path / "subscribe.txt")
+    _write(p, "# my note\n# http://user-disabled.com/z.m3u\n")
+
+    calls = []
+    def lookup(u):
+        calls.append(u)
+        return 0
+
+    n = tools.reenable_expired_disabled_urls(
+        p, cooldown_hours=0, now=datetime.datetime(2030, 1, 1), retry_after_lookup=lookup,
+    )
+    assert n == 0
+    assert calls == []
+    assert "# my note" in _read(p)
+    assert "# http://user-disabled.com/z.m3u" in _read(p)
+
+
+def test_lookup_recovery_leaves_other_lines_intact(tmp_path):
+    """A lookup-driven re-enable touches only the expired marker, leaving the rest intact."""
+    p = str(tmp_path / "subscribe.txt")
+    url = "http://a.com/x.m3u"
+    other = "http://b.com/y.m3u"
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(f"# my note\n{other}\n# auto-disabled@2026-07-14T12:00:00 {url}\n")
+
+    n = tools.reenable_expired_disabled_urls(
+        p, cooldown_hours=24,
+        now=datetime.datetime(2026, 7, 15, 13, 0, 0),
+        retry_after_lookup=lambda u: int(datetime.datetime(2026, 7, 14, 13, 0, 0).timestamp()),
+    )
+    assert n == 1
+    lines = _read(p).splitlines()
+    assert lines == ["# my note", other, url]

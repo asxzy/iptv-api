@@ -16,6 +16,7 @@ from tqdm import tqdm
 
 import utils.constants as constants
 import utils.frozen as frozen
+import utils.source_health as source_health
 from updates.epg import get_epg
 from updates.epg.tools import write_to_xml, compress_to_gz
 from updates.subscribe import get_channels_by_subscribe_urls
@@ -62,6 +63,26 @@ from utils.blacklist import get_blacklist
 logger = get_logger(constants.log_path, init=True)
 
 ProgressCallback = Callable[..., Any]
+
+
+def collect_disabled_source(disabled_set, source_url, reason="", *, lock=None,
+                            auto_disable_enabled=None, now=None) -> bool:
+    """Record a failed source for batch auto-disable if the toggle permits.
+
+    Returns True when the source was added to ``disabled_set``, False when
+    auto-disable is off or the source url is empty. Health recording is NOT done
+    here: the actual fetch site (subscribe/EPG request module) records it once,
+    so this collector cannot double-count a failure.
+    """
+    enabled = config.open_auto_disable_source if auto_disable_enabled is None else auto_disable_enabled
+    if not enabled or not source_url:
+        return False
+    if lock is not None:
+        with lock:
+            disabled_set.add(source_url)
+    else:
+        disabled_set.add(source_url)
+    return True
 
 
 class UpdateSource:
@@ -162,6 +183,11 @@ class UpdateSource:
         if config.open_history and os.path.exists(constants.frozen_path):
             frozen.load(constants.frozen_path)
 
+        # Source health persists independently of the history cache: it is what
+        # drives the stepped retry ladder even when open_history is off.
+        if os.path.exists(constants.source_health_path):
+            source_health.load(constants.source_health_path)
+
     def _make_blacklist_fetch(self):
         """Build the make_fetch(headers) used by the nested blacklist passes.
 
@@ -254,6 +280,13 @@ class UpdateSource:
     # stage 2: fetch subscribe/epg (concurrent)
     # ----------------------------
     async def _fetch_subscribe(self, channel_names: list[str], epg_urls_out: set = None):
+        reenabled = reenable_expired_disabled_urls(
+            constants.subscribe_path,
+            constants.subscribe_disable_cooldown_hours,
+            retry_after_lookup=source_health.get_retry_after,
+        )
+        if reenabled:
+            logger.info("Re-enabled %d auto-disabled subscribe source(s) for retest", reenabled)
         whitelist_entries, default_entries = get_subscribe_entries(constants.subscribe_path)
         disabled_count = count_disabled_urls(constants.subscribe_path)
 
@@ -520,7 +553,9 @@ class UpdateSource:
                 # re-enable any auto-disabled source past its cooldown so it is
                 # fetched/tested again this run.
                 reenabled = reenable_expired_disabled_urls(
-                    constants.subscribe_path, constants.subscribe_disable_cooldown_hours
+                    constants.subscribe_path,
+                    constants.subscribe_disable_cooldown_hours,
+                    retry_after_lookup=source_health.get_retry_after,
                 )
                 if reenabled:
                     logger.info("Re-enabled %d auto-disabled subscribe source(s) for retest", reenabled)
@@ -557,8 +592,13 @@ class UpdateSource:
                     per_source_lock = Lock()
 
                     def _mark_disabled(source_url, reason):
-                        with per_source_lock:
-                            per_source_disabled.add(source_url)
+                        collect_disabled_source(
+                            per_source_disabled,
+                            source_url,
+                            reason,
+                            lock=per_source_lock,
+                            auto_disable_enabled=config.open_auto_disable_source,
+                        )
 
                     source_sem = asyncio.Semaphore(5)
 
@@ -634,6 +674,9 @@ class UpdateSource:
                     except Exception:
                         logger.debug("final re-sort flush failed", exc_info=True)
                 final_result = await self._stop_aggregator()
+                # Source health persists regardless of open_history: the retry
+                # ladder must survive runs that do not keep the history cache.
+                source_health.save(constants.source_health_path)
                 if config.open_history:
                     self._save_cache(final_result)
                     frozen.save(constants.frozen_path)

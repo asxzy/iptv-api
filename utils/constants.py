@@ -51,6 +51,11 @@ cache_path = os.path.join(output_dir, "data/cache.gz")
 
 frozen_path = os.path.join(output_dir, "data/frozen.gz")
 
+# Per-source failure state (consecutive failures + next retry time). Independent
+# of the history cache: it drives the stepped source retry ladder even when
+# open_history is off.
+source_health_path = os.path.join(output_dir, "data/source_health.gz")
+
 speed_test_log_path = os.path.join(output_dir, "log/speed_test.log")
 
 result_log_path = os.path.join(output_dir, "log/result.log")

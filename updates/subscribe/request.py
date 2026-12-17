@@ -14,11 +14,13 @@ from tqdm import tqdm
 from tqdm.asyncio import tqdm_asyncio
 
 import utils.constants as constants
+import utils.source_health as source_health
 from utils.channel import format_channel_name
 from utils.config import config
 from utils.i18n import t
 from utils.requests.tools import get_soup_requests
 from utils.retry import retry_func
+from utils.retry_policy import CONTENT, classify_exception
 from utils.tools import (
     get_pbar_remaining,
     get_name_value,
@@ -28,6 +30,7 @@ from utils.tools import (
     request_first,
     save_url_content, close_logger_handlers,
     disable_urls_in_file,
+    reenable_expired_disabled_urls,
     check_url_by_keywords,
 )
 
@@ -635,6 +638,7 @@ def _fetch_single_subscribe_sync(
     channels = defaultdict(list)
     in_whitelist = whitelist and (subscribe_url in whitelist)
     disable_reason = None
+    failure_recorded = False
     try:
         response = None
         try:
@@ -642,6 +646,8 @@ def _fetch_single_subscribe_sync(
                                                             headers_override=headers_override), name=subscribe_url)
         except Exception as e:
             logger.error("Subscribe request failed: %s", e)
+            source_health.record_failure(source_url, classify_exception(e))
+            failure_recorded = True
             disable_reason = t("msg.auto_disable_request_failed")
         if response:
             if hasattr(response, 'text'):
@@ -650,7 +656,14 @@ def _fetch_single_subscribe_sync(
             else:
                 content = str(response)
             if not content:
+                source_health.record_failure(source_url, CONTENT)
+                failure_recorded = True
                 disable_reason = t("msg.auto_disable_empty_content")
+            else:
+                # Usable content — even if it matches none of the template's
+                # channels — proves the source itself is healthy. See the
+                # no-match note below.
+                source_health.record_success(source_url)
             try:
                 save_url_content('subscribe', subscribe_url, content)
             except Exception:
@@ -704,6 +717,8 @@ def _fetch_single_subscribe_sync(
             # culled good sources whenever the template shrank, so it is gone.
     except Exception as e:
         logger.error(t("msg.error_name_info").format(name=subscribe_url, info=e))
+        if not failure_recorded:
+            source_health.record_failure(source_url, classify_exception(e))
         if not disable_reason:
             disable_reason = t("msg.auto_disable_request_failed")
     finally:
@@ -782,6 +797,15 @@ async def get_channels_by_subscribe_urls(
     """
     Get the channels by subscribe urls
     """
+    # Auto-recover sources knocked out by an earlier failure before fetching the
+    # legacy path (idempotent if the caller already did this).
+    reenabled = reenable_expired_disabled_urls(
+        constants.subscribe_path,
+        constants.subscribe_disable_cooldown_hours,
+        retry_after_lookup=source_health.get_retry_after,
+    )
+    if reenabled:
+        logger.info("Re-enabled %d auto-disabled subscribe source(s) for retest", reenabled)
     normalized_names = {format_channel_name(name) for name in (names or []) if name}
     if whitelist:
         index_map = {u: i for i, u in enumerate(whitelist)}
