@@ -54,27 +54,67 @@ class ResultAggregator:
         self._flush_event = asyncio.Event()
         self._pending_channels: Set[Tuple[str, str]] = set()
         self._finished_channels: Set[Tuple[str, str]] = set()
+        self._statistics_channels: Set[Tuple[str, str]] = set()
+        self._stale_count = 0
+
+    @property
+    def stale_count(self) -> int:
+        """Number of stale (bootstrapped last-known-good) items added."""
+        return self._stale_count
+
+    def mark_channel_complete(self, cate: str, name: str) -> None:
+        """Mark a channel finished early (e.g. URL limit reached before the
+        scan of its remaining candidates).
+
+        The channel is queued for the next flush and its statistics are
+        emitted exactly once, even if the caller marks it complete again or
+        already added a last item with ``is_channel_last=True``.
+        """
+        self._finished_channels.add((cate, name))
+        self._pending_channels.add((cate, name))
+        self._emit_channel_statistics(cate, name)
+
+    def _emit_channel_statistics(self, cate: str, name: str) -> None:
+        key = (cate, name)
+        if key in self._statistics_channels:
+            return
+        self._statistics_channels.add(key)
+        try:
+            generate_channel_statistic(
+                self.stat_logger, cate, name, self.test_results[cate][name]
+            )
+            if _aggregator_logger.isEnabledFor(logging.DEBUG):
+                _aggregator_logger.debug(
+                    "Channel done: %s / %s — %d results", cate, name,
+                    len(self.test_results[cate][name]),
+                )
+        except Exception:
+            pass
 
     def add_item(self, cate: str, name: str, item: dict, is_channel_last: bool = False, is_last: bool = False,
-                 is_valid: bool = True):
+                 is_valid: bool = True, stale: bool = False):
         """
         Add a test result item for a specific category and name.
+
+        ``stale=True`` marks a last-known-good result carried over from a
+        previous run: it is still serialized/ranked into the output, but is
+        never treated as a newly validated result for flush counters.
         """
+        if stale:
+            try:
+                item = dict(item)
+                item["stale"] = True
+            except Exception:
+                pass
+            self._stale_count += 1
+            is_valid = False
         self.test_results[cate][name].append(item)
         self.is_last = is_last
         self._pending_channels.add((cate, name))
 
         if is_channel_last:
-            try:
-                self._finished_channels.add((cate, name))
-                generate_channel_statistic(self.stat_logger, cate, name, self.test_results[cate][name])
-                if _aggregator_logger.isEnabledFor(logging.DEBUG):
-                    _aggregator_logger.debug(
-                        "Channel done: %s / %s — %d results", cate, name,
-                        len(self.test_results[cate][name]),
-                    )
-            except Exception:
-                pass
+            self._finished_channels.add((cate, name))
+            self._emit_channel_statistics(cate, name)
 
         if is_valid and self.realtime_write:
             self._dirty = True
@@ -116,14 +156,45 @@ class ResultAggregator:
             finished = set()
 
         speed_test_filter_host = config.speed_test_filter_host
+        # Channels present in the incoming results (e.g. new subscribe-only
+        # categories/names absent from the template/local base_data) must
+        # still participate in ranking/filtering rather than being dropped.
+        effective_base: Dict[str, Dict[str, list]] = defaultdict(lambda: defaultdict(list))
+        for cate, names in (self.base_data or {}).items():
+            for name, values in (names or {}).items():
+                effective_base[cate][name] = list(values or [])
+        for cate, names in (test_copy or {}).items():
+            for name, items in (names or {}).items():
+                # Retained origins (whitelist/hls) are never probed (delay=-1)
+                # so get_sort_result would discard them from the result list;
+                # expose them through the base values so sort_channel_result
+                # keeps them for both existing and new channels.
+                retained = [
+                    dict(it) for it in (items or [])
+                    if isinstance(it, dict) and it.get("origin") in retain_origin
+                ]
+                if not retained:
+                    effective_base.setdefault(cate, {}).setdefault(name, [])
+                    continue
+                values = effective_base[cate].setdefault(name, [])
+                seen_urls = {it.get("url") for it in values if isinstance(it, dict) and it.get("url")}
+                for it in retained:
+                    url = it.get("url")
+                    if url and url in seen_urls:
+                        continue
+                    values.append(it)
+                    if url:
+                        seen_urls.add(url)
         if affected:
             partial_base = defaultdict(lambda: defaultdict(list))
             partial_result = defaultdict(lambda: defaultdict(list))
 
             for cate, name in affected:
-                base_entries = self.base_data.get(cate, {})
+                base_entries = effective_base.get(cate, {})
                 if name in base_entries:
                     partial_base[cate][name] = list(base_entries[name])
+                elif name not in effective_base.get(cate, {}):
+                    partial_base[cate][name] = []
 
                 partial_result[cate][name] = list(test_copy.get(cate, {}).get(name, []))
 
@@ -160,7 +231,7 @@ class ResultAggregator:
             # test_copy so they participate in re-ranking alongside new
             # subscribe/template results.  Cache entries are NOT in
             # test_results (they live in self.result from aggregator init),
-            # so they'd be silently dropped by the overwrite at line 197
+            # so they'd be silently dropped by the overwrite below
             # without this merge.
             for cate, names in list(self.result.items()):
                 for name, items in list(names.items()):
@@ -177,7 +248,7 @@ class ResultAggregator:
                             existing_urls.add(item["url"])
             try:
                 new_sorted = sort_channel_result(
-                    self.base_data, result=test_copy, filter_host=speed_test_filter_host,
+                    effective_base, result=test_copy, filter_host=speed_test_filter_host,
                     ipv6_support=self.ipv6_support
                 )
             except Exception:
@@ -185,27 +256,65 @@ class ResultAggregator:
 
         merged = defaultdict(lambda: defaultdict(list))
 
-        for cate, names in self.base_data.items():
+        # Seed the merged view with previous output for every known channel
+        # (template/local nodes AND channels introduced by earlier results).
+        for cate, names in (self.base_data or {}).items():
             for name in names.keys():
                 merged[cate][name] = list(self.result.get(cate, {}).get(name, []))
+        for cate, names in (self.result or {}).items():
+            for name in names.keys():
+                merged[cate].setdefault(name, list(self.result.get(cate, {}).get(name, [])))
+        for cate, names in (test_copy or {}).items():
+            for name in names.keys():
+                merged[cate].setdefault(name, [])
 
         for cate, names in new_sorted.items():
-            if cate not in self.base_data:
-                continue
             for name, vals in names.items():
-                if name in self.base_data.get(cate, {}) and vals:
+                if vals:
                     merged[cate][name] = list(vals)
+                else:
+                    merged[cate].setdefault(name, [])
+
+        # Last-known-good (stale) items must still serialize into the output
+        # even if fresh ranking/filtering thresholds would now reject them.
+        def _append_stale(source):
+            for cate, names in (source or {}).items():
+                for name, items in (names or {}).items():
+                    channel_items = merged[cate][name]
+                    seen_urls = {
+                        it.get("url") for it in channel_items
+                        if isinstance(it, dict) and it.get("url")
+                    }
+                    for item in items or []:
+                        if not isinstance(item, dict) or not item.get("stale"):
+                            continue
+                        url = item.get("url")
+                        if url and url not in seen_urls:
+                            channel_items.append(item)
+                            seen_urls.add(url)
+
+        _append_stale(test_copy)
+        # In a partial flush the previous self.result carries stale entries
+        # for affected channels; keep them too.
+        if affected:
+            _append_stale(self.result)
 
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(
-            None,
-            write_channel_to_file,
-            merged,
-            self.ipv6_support,
-            self.first_channel_name,
-            True,
-            is_last,
-        )
+        try:
+            await loop.run_in_executor(
+                None,
+                write_channel_to_file,
+                merged,
+                self.ipv6_support,
+                self.first_channel_name,
+                True,
+                is_last,
+            )
+        except Exception:
+            # Write failed: keep the previous self.result / result_store view
+            # intact and re-raise so flush_once logs the failed flush.
+            _aggregator_logger.exception("Atomic result write failed; keeping previous in-memory view")
+            raise
 
         # Push merged result to shared in-memory store for live serving
         try:

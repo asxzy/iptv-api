@@ -275,13 +275,52 @@ def show_unmatch_log():
     return response
 
 
+def _build_update_status_payload(st) -> dict:
+    """Merge the persisted pipeline status with live scanner observability.
+
+    Existing status keys (including those from older status files that lack
+    scanner fields) are preserved.  ``scan`` and its flat aliases are always
+    present: a readable durable store wins over a scan block stored in the
+    status file; otherwise the file's scan block (if any) is kept, and when
+    neither is available safe zeroed defaults are returned.
+    """
+    from utils.processing_status import (
+        empty_scan_stats,
+        normalize_scan_stats,
+        read_scan_snapshot,
+    )
+
+    payload = status.get()
+    if isinstance(st, dict):
+        payload.update(st)
+    file_scan = st.get("scan") if isinstance(st, dict) else None
+    live = None
+    try:
+        db_path = app.config.get("SCAN_STATE_DB_PATH") or None
+        live = read_scan_snapshot(db_path)
+    except Exception:
+        live = None
+    if live is not None:
+        scan = normalize_scan_stats(live)
+    elif file_scan is not None:
+        scan = normalize_scan_stats(file_scan)
+    else:
+        scan = empty_scan_stats()
+    payload["scan"] = scan
+    payload["scan_pending"] = scan["pending"]
+    payload["scan_failed"] = scan["failed"]
+    payload["scan_quarantined_sources"] = scan["quarantined_sources"]
+    payload["scan_next_retry_at"] = scan["next_retry_at"]
+    return payload
+
+
 @app.route("/update-status")
 def show_status():
     _log_request()
     # Read from the cross-process file so we see the real pipeline state.
     # Fall back to the in-process singleton (which is always idle here).
     st = read_status_file() or status.get()
-    return jsonify(st)
+    return jsonify(_build_update_status_payload(st))
 
 
 @app.route('/hls_proxy/<channel_id>', methods=['GET'])

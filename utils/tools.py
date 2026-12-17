@@ -605,10 +605,26 @@ def merge_txt_multi_source(content):
     return "\n".join(out)
 
 
+def _result_stale_header(response, path):
+    """Mark ``response`` when ``path`` holds last-known-good (stale) output."""
+    try:
+        from utils.result_store import result_store as _rs
+        if _rs.get_stale(path):
+            response.headers["X-Result-Stale"] = "1"
+    except Exception:
+        pass
+    return response
+
+
 def get_result_file_content(path=None, show_content=False, file_type=None, merge_source=False):
     """
     Get the content of the result file. When merge_source is True, the txt is collapsed so
     each station has a single '#'-joined multi-source line (see merge_txt_multi_source).
+
+    Cached content in ``result_store`` takes precedence over disk; when that
+    entry is marked stale (last-known-good carried over while a scan is still
+    running), the response carries ``X-Result-Stale: 1``.  A file served from
+    disk uses the same header when ``result_store`` marks that path stale.
     """
     if merge_source:
         file_type = "txt"
@@ -619,13 +635,18 @@ def get_result_file_content(path=None, show_content=False, file_type=None, merge
     )
     try:
         from utils.result_store import result_store as _rs
-        cached = _rs.get(result_file)
+        if hasattr(_rs, "get_with_status"):
+            cached, _stale = _rs.get_with_status(result_file)
+        else:
+            cached, _stale = _rs.get(result_file), False
         if cached is not None:
             content = cached
             if merge_source:
                 content = merge_txt_multi_source(content)
             response = make_response(content)
             response.mimetype = 'text/plain'
+            if _stale:
+                response.headers["X-Result-Stale"] = "1"
             return response
     except Exception:
         pass
@@ -634,7 +655,8 @@ def get_result_file_content(path=None, show_content=False, file_type=None, merge
             if file_type == "m3u" or not file_type:
                 result_file = os.path.splitext(path)[0] + ".m3u"
             if file_type != "txt" and show_content == False:
-                return send_file(resource_path(result_file), as_attachment=True)
+                response = send_file(resource_path(result_file), as_attachment=True)
+                return _result_stale_header(response, result_file)
         with open(result_file, "r", encoding="utf-8") as file:
             content = file.read()
         if merge_source:
@@ -667,6 +689,12 @@ def get_result_file_content(path=None, show_content=False, file_type=None, merge
             content = constants.waiting_tip
     response = make_response(content)
     response.mimetype = 'text/plain'
+    try:
+        from utils.result_store import result_store as _rs
+        if _rs.get_stale(result_file):
+            response.headers["X-Result-Stale"] = "1"
+    except Exception:
+        pass
     return response
 
 
