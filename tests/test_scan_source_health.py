@@ -191,6 +191,100 @@ def test_default_max_quarantine_is_thirty_minutes(store, clock):
     assert manager.max_quarantine == 1800.0
 
 
+def test_explicit_zero_max_quarantine_disables_quarantine(store, clock):
+    manager = SourceHealthManager(
+        store,
+        clock=clock,
+        base_quarantine=60.0,
+        max_quarantine=0,
+    )
+    source = "http://src.example/list.txt"
+    at = clock()
+
+    assert manager.max_quarantine == 0.0
+    assert manager.cooldown_for(source, 1, "connect_timeout", now=at) == 0.0
+
+    health = manager.record_outcome(failure(source, "connect_timeout"), now=at)
+
+    assert health.state == SOURCE_ACTIVE
+    assert health.quarantined_until is None
+    assert health.failures == 1
+    assert health.last_error_class == "connect_timeout"
+    assert health.yield_total == 1
+    assert health.yield_success == 0
+    assert manager.is_available(source) is True
+    assert manager.next_retry_at(source) is None
+
+
+def test_config_zero_quarantine_seconds_disables_quarantine(
+    store, clock, monkeypatch
+):
+    import utils.config as config_mod
+
+    monkeypatch.setattr(
+        config_mod,
+        "config",
+        type("Cfg", (), {"scan_source_quarantine_seconds": 0})(),
+    )
+    manager = SourceHealthManager(store, clock=clock, base_quarantine=60.0)
+    source = "http://src.example/list.txt"
+
+    assert manager.max_quarantine == 0.0
+    assert manager.cooldown_for(source, 1, "connect_timeout", now=clock()) == 0.0
+    health = manager.record_outcome(failure(source), now=clock())
+    assert health.state == SOURCE_ACTIVE
+    assert health.quarantined_until is None
+    assert health.failures == 1
+    assert manager.is_available(source) is True
+
+
+def test_negative_config_quarantine_seconds_is_treated_as_zero(
+    store, clock, monkeypatch
+):
+    import utils.config as config_mod
+
+    monkeypatch.setattr(
+        config_mod,
+        "config",
+        type("Cfg", (), {"scan_source_quarantine_seconds": -30})(),
+    )
+    manager = SourceHealthManager(store, clock=clock, base_quarantine=60.0)
+    assert manager.max_quarantine == 0.0
+    assert manager.cooldown_for("http://x.example/list.txt", 1, "connect_timeout") == 0.0
+
+
+def test_unparseable_config_quarantine_seconds_uses_default(
+    store, clock, monkeypatch
+):
+    import utils.config as config_mod
+
+    monkeypatch.setattr(
+        config_mod,
+        "config",
+        type("Cfg", (), {"scan_source_quarantine_seconds": "not-a-number"})(),
+    )
+    manager = SourceHealthManager(store, clock=clock, base_quarantine=60.0)
+    assert manager.max_quarantine == 1800.0
+
+
+def test_positive_max_quarantine_still_quarantines(store, clock):
+    manager = SourceHealthManager(
+        store,
+        clock=clock,
+        base_quarantine=60.0,
+        max_quarantine=600.0,
+    )
+    source = "http://src.example/list.txt"
+    at = clock()
+
+    health = manager.record_outcome(failure(source, "connect_timeout"), now=at)
+
+    assert health.state == SOURCE_QUARANTINED
+    assert health.quarantined_until == at + 60.0
+    assert health.failures == 1
+    assert manager.is_available(source) is False
+
+
 # ---------------------------------------------------------------------------
 # 2. Half-open recovery
 # ---------------------------------------------------------------------------
@@ -418,6 +512,39 @@ def test_snapshot_disabled_by_default(store, clock):
     assert manager.snapshot_path("http://src.example/list.txt") is None
     assert manager.cached_outcome("http://src.example/list.txt", now=clock()) is None
     manager.record_outcome(success("http://src.example/list.txt"), now=clock())
+
+
+def test_snapshot_serialization_error_does_not_fail_successful_fetch(
+    store, clock, tmp_path
+):
+    source = "http://unserializable.example/list.txt"
+    manager = SourceHealthManager(
+        store,
+        clock=clock,
+        base_quarantine=60.0,
+        max_quarantine=600.0,
+        snapshot_dir=str(tmp_path / "snapshots"),
+    )
+    at = clock()
+    bad_entry = FetchedEntry(
+        category="News",
+        name="CCTV1",
+        url="http://bad.example/1.ts",
+        headers={"x": {1, 2, 3}},  # set is not JSON-serializable
+    )
+    outcome = SourceFetchOutcome(
+        source=source,
+        ok=True,
+        entries=(bad_entry,),
+        fetched_at=at,
+    )
+
+    health = manager.record_outcome(outcome, now=at)
+
+    assert health.state == SOURCE_ACTIVE
+    assert health.yield_success == 1
+    assert health.yield_total == 1
+    assert manager.cached_outcome(source, now=at) is None
 
 
 # ---------------------------------------------------------------------------
