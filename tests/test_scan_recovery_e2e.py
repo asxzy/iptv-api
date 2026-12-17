@@ -669,7 +669,7 @@ class Config:
     scan_max_concurrency = 1
     scan_lease_seconds = 0.2
     scan_heartbeat_seconds = 0.1
-    scan_ttl_seconds = 0.0
+    scan_ttl_seconds = 100000.0
     scan_stale_grace_seconds = 86400.0
     scan_host_promote_after = 2
     scan_ip_promote_after = 3
@@ -865,7 +865,7 @@ class Config:
     scan_max_concurrency = 1
     scan_lease_seconds = 60.0
     scan_heartbeat_seconds = 30.0
-    scan_ttl_seconds = 0.0
+    scan_ttl_seconds = 100000.0
     scan_stale_grace_seconds = 86400.0
     scan_host_promote_after = 2
     scan_ip_promote_after = 3
