@@ -78,7 +78,9 @@ def _config_max_quarantine(default: float) -> float:
         value = float(raw)
     except (TypeError, ValueError):
         return default
-    return value if value > 0 else default
+    # A configured 0 (or negative) explicitly disables quarantine; only a
+    # missing/unparseable value falls back to the default.
+    return value if value > 0 else 0.0
 
 
 class SourceHealthManager:
@@ -101,7 +103,7 @@ class SourceHealthManager:
         if max_quarantine is None:
             default_max = max(self.base_quarantine, 1800.0)
             max_quarantine = _config_max_quarantine(default_max)
-        self.max_quarantine = float(max_quarantine)
+        self.max_quarantine = max(0.0, float(max_quarantine))
         self.snapshot_dir = os.fspath(snapshot_dir) if snapshot_dir is not None else None
         self.snapshot_ttl_seconds = float(snapshot_ttl_seconds)
         self.probe_lease_seconds = float(
@@ -225,6 +227,10 @@ class SourceHealthManager:
         now: float | None = None,
     ) -> float:
         """Deterministic quarantine cooldown for the ``failures``-th failure."""
+        ceiling = float(self.max_quarantine)
+        if ceiling <= 0.0:
+            # Quarantine disabled (``scan_source_quarantine_seconds = 0``).
+            return 0.0
         policy_scope_delay = backoff_delay(
             error_class,
             failures,
@@ -233,7 +239,7 @@ class SourceHealthManager:
             now=now,
         )
         floor = max(0.0, self.base_quarantine)
-        ceiling = max(floor, self.max_quarantine)
+        ceiling = max(floor, ceiling)
         return min(ceiling, max(floor, policy_scope_delay))
 
     # ------------------------------------------------------------------
@@ -274,7 +280,7 @@ class SourceHealthManager:
         return self.store.record_source_failure(
             source,
             outcome.error_class or "unknown",
-            quarantined_until=at + cooldown,
+            quarantined_until=at + cooldown if cooldown > 0.0 else None,
             now=at,
         )
 
@@ -297,9 +303,10 @@ class SourceHealthManager:
 
         try:
             save_source_snapshot(path, outcome, now=now)
-        except OSError:
-            # Caching is best-effort; a read-only snapshot dir must never turn
-            # a successful fetch into a failure.
+        except Exception:
+            # Caching is best-effort; a read-only snapshot dir or an
+            # unserializable payload must never turn a successful fetch into
+            # a failure.
             pass
 
     def cached_outcome(
