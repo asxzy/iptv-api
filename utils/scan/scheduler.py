@@ -181,6 +181,7 @@ class ScanScheduler:
         result_callback: Callable | None = None,
         stop_event: asyncio.Event | None = None,
         resolver: AsyncResolver | None = None,
+        session=None,
         max_concurrency: int | None = None,
         http_semaphore: asyncio.Semaphore | None = None,
         probe_semaphore: asyncio.Semaphore | None = None,
@@ -204,6 +205,7 @@ class ScanScheduler:
         self.result_callback = result_callback
         self.stop_event = stop_event
         self.resolver = resolver
+        self._session = session
         self.owner = owner
         self._http_semaphore = http_semaphore
         self._probe_semaphore = probe_semaphore
@@ -283,6 +285,10 @@ class ScanScheduler:
             )
         self.timeout = _config_value(cfg, "speed_test_timeout", 10)
         self._filter_resolution = None
+        self.local_error_defer_seconds = max(
+            0.0,
+            float(_config_value(cfg, "scan_local_error_defer_seconds", 5.0) or 5.0),
+        )
 
         # In-memory registration state.
         self._units: dict[str, ScanUnit] = {}
@@ -292,7 +298,9 @@ class ScanScheduler:
         self._observed_host_ips: dict[str, str] = {}
         self._failed_host_urls: dict[str, set[str]] = {}
         self._failed_ip_urls: dict[str, set[str]] = {}
-        self._half_open_held: list[tuple[str, str]] = []
+        # Per-worker half-open slots: token -> [(scope, scope_key), ...]
+        self._half_open_held: dict[str, list[tuple[str, str]]] = {}
+        self._worker_seq = 0
         self._quota_counts: dict[tuple[str, str], int] = {}
         self._wake = asyncio.Event()
         self._deferred_this_run: set[str] = set()
@@ -659,13 +667,18 @@ class ScanScheduler:
             return "deferred"
 
         # Half-open acquisition for any circuit in cooldown-expired state.
+        # Each dispatched worker gets a unique token so its half-open slots are
+        # owned and released independently of other concurrent probes.
+        token: str | None = None
         if decision.half_open_scopes:
+            self._worker_seq += 1
+            token = f"{self.owner}:{self._worker_seq}:{item.unit_key}"
             acquired: list[tuple[str, str]] = []
             for scope, scope_key in decision.half_open_scopes:
                 if self.store.acquire_half_open(
                     scope,
                     scope_key,
-                    self.owner,
+                    token,
                     now=now,
                     lease_seconds=self.lease_seconds,
                     limit=self.half_open_limit,
@@ -674,15 +687,15 @@ class ScanScheduler:
                 else:
                     for held_scope, held_key in acquired:
                         self.store.release_half_open(
-                            held_scope, held_key, self.owner, now=now
+                            held_scope, held_key, token, now=now
                         )
                     retry_at = self._half_open_retry_at(item, scope, scope_key, now)
                     self._defer_item(item, retry_at, now=now)
                     report.deferred_cooldown += 1
                     return "deferred"
-            self._half_open_held.extend(acquired)
+            self._half_open_held[token] = acquired
 
-        worker = asyncio.create_task(self._probe_worker(item, decision, report))
+        worker = asyncio.create_task(self._probe_worker(item, decision, report, token))
         self._tasks.add(worker)
         return "started"
 
@@ -807,7 +820,11 @@ class ScanScheduler:
     # ------------------------------------------------------------------
 
     async def _probe_worker(
-        self, item: ScanItem, decision: "_CircuitDecision", report: RunReport
+        self,
+        item: ScanItem,
+        decision: "_CircuitDecision",
+        report: RunReport,
+        token: str | None = None,
     ) -> None:
         key = item.unit_key
         heartbeat = asyncio.create_task(self._heartbeat(key))
@@ -817,12 +834,13 @@ class ScanScheduler:
                 if self._should_stop():
                     self._release_quietly(key)
                     report.cancelled += 1
+                    self._release_half_open_held(token, now=self.clock())
                     return
                 outcome = await self._call_prober(item)
         except asyncio.CancelledError:
             self._release_quietly(key)
             report.cancelled += 1
-            self._release_half_open_held(now=self.clock())
+            self._release_half_open_held(token, now=self.clock())
             raise
         finally:
             heartbeat.cancel()
@@ -832,8 +850,9 @@ class ScanScheduler:
                 pass
         if outcome is None:
             self._release_quietly(key)
+            self._release_half_open_held(token, now=self.clock())
             return
-        await self._handle_outcome(item, decision, outcome, report)
+        await self._handle_outcome(item, decision, outcome, report, token=token)
 
     async def _heartbeat(self, unit_key: str) -> None:
         """Renew ``unit_key``'s lease every ``heartbeat_seconds`` while probing."""
@@ -859,7 +878,7 @@ class ScanScheduler:
             if self._prober_kwargs:
                 available = {
                     "timeout": self.timeout,
-                    "session": None,
+                    "session": self._session,
                     "http_semaphore": self._http_semaphore,
                     "probe_semaphore": self._probe_semaphore,
                     "filter_resolution": self._filter_resolution,
@@ -910,6 +929,8 @@ class ScanScheduler:
         decision: "_CircuitDecision",
         outcome: ProbeOutcome,
         report: RunReport,
+        *,
+        token: str | None = None,
     ) -> None:
         key = item.unit_key
         now = self.clock()
@@ -922,26 +943,31 @@ class ScanScheduler:
         if is_local_error(error_class):
             self._release_quietly(key)
             report.cancelled += 1
-            self._release_half_open_held(now=now)
-            # Do not immediately re-claim and re-probe the same item in this run.
+            self._release_half_open_held(token, now=now)
+            # Do not immediately re-claim and re-probe the same item in this run
+            # nor on a following run at the same clock instant.
             self._deferred_this_run.add(key)
+            if self.local_error_defer_seconds > 0:
+                self._deferred_until[key] = now + self.local_error_defer_seconds
             return
-
-        report.probed += 1
 
         # Success or quality rejection with ok=True.
         if outcome.ok:
-            await self._handle_success(item, decision, outcome, report, now=now)
+            await self._handle_success(item, decision, outcome, report, now=now, token=token)
             return
 
         # Quality rejection reported with ok=False and a quality error class.
         if is_quality_error(error_class) or outcome.is_quality_failure:
             # Still a completed attempt with a stored result; no health impact.
-            await self._store_quality_failure(item, decision, outcome, report, now=now)
+            await self._store_quality_failure(
+                item, decision, outcome, report, now=now, token=token
+            )
             return
 
-        # Remote health failure.
-        await self._handle_health_failure(item, decision, outcome, report, now=now)
+        # Remote health failure.  ``report.probed`` is incremented by the
+        # handler only after the item transition commits, so an unowned
+        # (lease-lost) outcome is never counted.
+        await self._handle_health_failure(item, decision, outcome, report, now=now, token=token)
 
     def _normalize_outcome(self, item: ScanItem, outcome: ProbeOutcome) -> ProbeOutcome:
         if outcome.url == item.url:
@@ -1022,6 +1048,7 @@ class ScanScheduler:
         report: RunReport,
         *,
         now: float,
+        token: str | None = None,
     ) -> None:
         key = item.unit_key
         result = self._build_result(item, outcome)
@@ -1033,15 +1060,19 @@ class ScanScheduler:
             ttl_seconds=self.ttl_seconds,
         )
         if not committed:
+            # Lease lost/reclaimed: do not announce or change counters, but
+            # release any half-open slot this worker still holds.
+            self._release_half_open_held(token, now=now)
             return
+        report.probed += 1
         self._completed_this_run.add(key)
         report.succeeded += 1
         if not outcome.is_quality_failure:
             # Quality rejections are completed results, but must never close
             # or reset breaker health (they are not availability evidence).
             self._record_quota_success(item, outcome)
-            self._close_circuits_on_success(item, decision, outcome, now=now)
-        self._release_half_open_held(now=now)
+            self._close_circuits_on_success(item, decision, outcome, now=now, token=token)
+        self._release_half_open_held(token, now=now)
         stored = self.store.get_item(key) or item
         await self._invoke_callback(stored, outcome)
 
@@ -1053,6 +1084,7 @@ class ScanScheduler:
         report: RunReport,
         *,
         now: float,
+        token: str | None = None,
     ) -> None:
         # A quality rejection with ok=False is still a completed result for the
         # item (result metrics stored) but never touches breaker health and
@@ -1063,13 +1095,15 @@ class ScanScheduler:
             key, self.owner, result, now=now, ttl_seconds=self.ttl_seconds
         )
         if not committed:
+            self._release_half_open_held(token, now=now)
             return
+        report.probed += 1
         self._completed_this_run.add(key)
         report.failed += 1
         self._bump_error(report, outcome.error_class)
         # Quality never updates or closes breakers; just release the held
         # half-open trial slot so another probe may try later.
-        self._release_half_open_held(now=now)
+        self._release_half_open_held(token, now=now)
         stored = self.store.get_item(key) or item
         await self._invoke_callback(stored, outcome)
 
@@ -1080,6 +1114,7 @@ class ScanScheduler:
         outcome: ProbeOutcome,
         *,
         now: float,
+        token: str | None = None,
     ) -> None:
         url = item.url
         host = item.host or host_for_url(url)
@@ -1094,17 +1129,56 @@ class ScanScheduler:
             existing = self.store.get_scope_health(scope, scope_key)
             if existing is None:
                 continue
+            if existing.state == CIRCUIT_HALF_OPEN and not self._owns_half_open(
+                existing, scope, scope_key, token
+            ):
+                # Another worker owns this half-open trial; its outcome decides.
+                continue
             if existing.state != CIRCUIT_CLOSED or existing.failures:
                 self.store.close_circuit(scope, scope_key, now=now)
-        # A success clears the host/IP failure evidence for this URL/host.
+        # A success clears only this URL's host/IP failure evidence, keeping
+        # failure evidence recorded for other URLs on the same host/IP.
         if host:
-            self._failed_host_urls.pop(host, None)
+            failed = self._failed_host_urls.get(host)
+            if failed is not None:
+                failed.discard(url)
+                if not failed:
+                    self._failed_host_urls.pop(host, None)
         if ip:
-            self._failed_ip_urls.pop(ip, None)
+            failed = self._failed_ip_urls.get(ip)
+            if failed is not None:
+                failed.discard(url)
+                if not failed:
+                    self._failed_ip_urls.pop(ip, None)
         self._deferred_until.pop(item.unit_key, None)
 
+    def _owns_half_open(
+        self,
+        health: ScopeHealth,
+        scope: str,
+        scope_key: str,
+        token: str | None,
+    ) -> bool:
+        """True when ``token`` legitimately holds a trial slot on this circuit.
+
+        Checked against this worker's own held-slot list, so a worker can never
+        close a circuit owned by another (or an unrelated None-owned) trial.
+        """
+        if token is None:
+            return False
+        if health.half_open_owner == token:
+            return True
+        # With half_open_limit > 1, store.half_open_owner points at the latest
+        # slot; this worker owns the trial if it actually holds a slot.
+        return (scope, scope_key) in self._half_open_held.get(token, ())
+
     def _close_half_open_trials(
-        self, item: ScanItem, decision: "_CircuitDecision", *, now: float
+        self,
+        item: ScanItem,
+        decision: "_CircuitDecision",
+        *,
+        now: float,
+        token: str | None = None,
     ) -> None:
         url = item.url
         host = item.host or host_for_url(url)
@@ -1119,24 +1193,26 @@ class ScanScheduler:
             existing = self.store.get_scope_health(scope, scope_key)
             if existing is None:
                 continue
-            if existing.state == CIRCUIT_HALF_OPEN and (
-                existing.half_open_owner == self.owner or existing.half_open_owner is None
+            if existing.state == CIRCUIT_HALF_OPEN and self._owns_half_open(
+                existing, scope, scope_key, token
             ):
                 self.store.close_circuit(scope, scope_key, now=now)
 
-    def _release_half_open_held(self, *, now: float) -> None:
-        """Release any half-open slots on failure paths that leave circuit state."""
-        # On failure the circuit is re-opened (open_circuit clears half_open_*);
-        # this hook exists for paths that neither close nor reopen (e.g. cancel).
-        for scope, scope_key in list(self._half_open_held):
-            health = self.store.get_scope_health(scope, scope_key)
-            if (
-                health is not None
-                and health.state == CIRCUIT_HALF_OPEN
-                and health.half_open_owner == self.owner
-            ):
-                self.store.release_half_open(scope, scope_key, self.owner, now=now)
-        self._half_open_held.clear()
+    def _release_half_open_held(self, token: str | None, *, now: float) -> None:
+        """Release only the half-open slots held by ``token`` (one worker)."""
+        if token is None:
+            return
+        pairs = self._half_open_held.pop(token, None)
+        if not pairs:
+            return
+        for scope, scope_key in pairs:
+            try:
+                # Remove just this worker's slot row; ``release_half_open``
+                # keeps another worker's representative owner fields intact
+                # when slots remain, and clears them when none do.
+                self.store.release_half_open(scope, scope_key, token, now=now)
+            except Exception:  # pragma: no cover - defensive (store closed)
+                pass
 
     def _record_quota_success(self, item: ScanItem, outcome: ProbeOutcome) -> None:
         valid = (
@@ -1162,6 +1238,7 @@ class ScanScheduler:
         report: RunReport,
         *,
         now: float,
+        token: str | None = None,
     ) -> None:
         key = item.unit_key
         error_class = outcome.error_class or ErrorClass.UNKNOWN
@@ -1171,56 +1248,41 @@ class ScanScheduler:
         host = item.host or host_for_url(url)
 
         # Resolve IP evidence lazily when transport failures lack an explicit IP.
-        if outcome.resolved_ip and host:
-            self._observed_host_ips[host] = outcome.resolved_ip
         ip = outcome.resolved_ip or decision.ip_key
         if ip is None and host and self.resolver is not None and self._is_transport_error(ec):
             try:
                 ip = await self.resolver.resolve(host, now=self.clock())
             except Exception:
                 ip = None
-            if ip:
-                self._observed_host_ips[host] = ip
 
-        # --- URL scope: always record failure evidence ------------------
+        # --- Read-only computation of every transition -----------------
+        # Nothing (store health, evidence maps, report counters, callbacks)
+        # is mutated until ``mark_failed`` commits ownership of the item.
         url_health = self.store.get_scope_health(Scope.URL.value, url)
         url_failures = (url_health.failures if url_health is not None else 0) + 1
         url_delay = self._delay(ec, url_failures, Scope.URL, url, outcome.retry_after, now)
         url_open_until: float | None = None
 
-        # Determine whether this URL failure opens a circuit.
         url_policy_scope = self._resolve_scope(policy.scope)
         promote_single = bool(getattr(policy, "promote_on_single", False))
         if url_policy_scope is Scope.HOST and promote_single:
-            # Host-immediate failure: URL failure is evidence but URL circuit
-            # itself need not open; the host opens below.
+            # Host-immediate failure: URL failure is evidence but the URL
+            # circuit itself need not open; the host opens below.
             url_open_until = None
         elif not policy.retryable:
             url_open_until = now + max(float(policy.max_backoff or 0.0), url_delay)
         else:
             url_open_until = now + url_delay
-        if url_open_until is not None:
-            self.store.open_circuit(
-                Scope.URL.value,
-                url,
-                open_until=url_open_until,
-                error_class=ec.value,
-                now=now,
-            )
-            if host:
-                self._failed_host_urls.setdefault(host, set()).add(url)
-            # Also record plain failed URL failures for URL-scoped entries whose
-            # circuit was not opened by policy branch above.
-        else:
-            self._record_url_failure_evidence(url, ec, url_failures, now)
 
-        # --- HOST scope promotion --------------------------------------
+        # HOST scope promotion.
         host_open_until: float | None = None
         host_health = (
             self.store.get_scope_health(Scope.HOST.value, host) if host else None
         )
         host_failures = (host_health.failures if host_health is not None else 0) + 1
-        distinct_host_urls = len(self._failed_host_urls.get(host or "", set()))
+        host_urls_after = set(self._failed_host_urls.get(host or "", set()))
+        if url_open_until is not None:
+            host_urls_after.add(url)
         host_promoted = False
         if host:
             host_scope = self._resolve_scope(policy.scope) is Scope.HOST and promote_single
@@ -1232,7 +1294,7 @@ class ScanScheduler:
             promoted_scope = None
             if host_scope:
                 promoted_scope = Scope.HOST
-            elif escalate_scope is Scope.HOST and distinct_host_urls >= max(
+            elif escalate_scope is Scope.HOST and len(host_urls_after) >= max(
                 1, int(self.host_promote_after)
             ):
                 promoted_scope = Scope.HOST
@@ -1242,33 +1304,18 @@ class ScanScheduler:
                     ec, host_failures, Scope.HOST, host, outcome.retry_after, now
                 )
                 host_open_until = now + host_delay
-                self.store.open_circuit(
-                    Scope.HOST.value,
-                    host,
-                    open_until=host_open_until,
-                    error_class=ec.value,
-                    now=now,
-                )
 
-        # --- IP scope promotion (transport evidence only) --------------
+        # IP scope promotion (transport evidence only).
         ip_open_until: float | None = None
+        ip_urls_after = set(self._failed_ip_urls.get(ip, set())) if ip else set()
         if ip and self._is_transport_error(ec):
-            self._failed_ip_urls.setdefault(ip, set()).add(url)
-            distinct_ip_urls = len(self._failed_ip_urls.get(ip, set()))
-            if distinct_ip_urls >= self.ip_promote_after:
+            ip_urls_after.add(url)
+            if len(ip_urls_after) >= self.ip_promote_after:
                 ip_health = self.store.get_scope_health(Scope.IP.value, ip)
                 ip_failures = (ip_health.failures if ip_health is not None else 0) + 1
                 ip_delay = self._delay(ec, ip_failures, Scope.IP, ip, outcome.retry_after, now)
                 ip_open_until = now + ip_delay
-                self.store.open_circuit(
-                    Scope.IP.value,
-                    ip,
-                    open_until=ip_open_until,
-                    error_class=ec.value,
-                    now=now,
-                )
 
-        # --- Item failure transition -----------------------------------
         item_failures = item.failures + 1
         item_delay_key = host if (host_promoted and host) else url
         item_delay_scope = Scope.HOST if (host_promoted and host) else Scope.URL
@@ -1276,9 +1323,6 @@ class ScanScheduler:
             ec, item_failures, item_delay_scope, item_delay_key, outcome.retry_after, now
         )
         if not policy.retryable:
-            # Respect non-retryable policies: back off to max_backoff (or the
-            # configured retry_after) instead of retrying immediately.  Store
-            # mark_failed requires a float next_retry_at.
             non_retry_wait = max(float(policy.max_backoff or 0.0), item_delay)
             if outcome.retry_after is not None:
                 non_retry_wait = max(non_retry_wait, float(outcome.retry_after))
@@ -1289,29 +1333,74 @@ class ScanScheduler:
                 next_retry_at = candidate
         next_retry_at = max(next_retry_at, now + 1e-6)
 
-        prior = self.store.get_item(key) or item
-        prior_result = prior.result if isinstance(prior.result, dict) else None
-        prior_result_at = prior.result_at
-
-        self.store.mark_failed(
+        # --- Commit the item failure; only act if we still own the lease ---
+        committed = self.store.mark_failed(
             key, self.owner, ec.value, next_retry_at, now=now
         )
+        if not committed:
+            # Lease was lost/expired/reclaimed: do not touch breaker health,
+            # evidence, report counts, or invoke the callback on unowned state.
+            self._release_half_open_held(token, now=now)
+            return
+
+        prior_result = item.result if isinstance(item.result, dict) else None
+        prior_result_at = item.result_at
+        stored_now = self.store.get_item(key)
+        if stored_now is not None:
+            # ``mark_failed`` preserves the last-known-good result.
+            prior_result = stored_now.result if isinstance(stored_now.result, dict) else None
+            prior_result_at = stored_now.result_at
+            item = stored_now
+
+        # --- Apply breaker/evidence transitions (only after commit) ----
+        if outcome.resolved_ip and host:
+            self._observed_host_ips[host] = outcome.resolved_ip
+        if ip and host and outcome.resolved_ip is None and self._is_transport_error(ec):
+            self._observed_host_ips.setdefault(host, ip)
+
+        if url_open_until is not None:
+            self.store.open_circuit(
+                Scope.URL.value,
+                url,
+                open_until=url_open_until,
+                error_class=ec.value,
+                now=now,
+            )
+            if host:
+                self._failed_host_urls.setdefault(host, set()).add(url)
+        else:
+            self._record_url_failure_evidence(url, ec, url_failures, now)
+
+        if host_promoted and host_open_until is not None and host:
+            self.store.open_circuit(
+                Scope.HOST.value,
+                host,
+                open_until=host_open_until,
+                error_class=ec.value,
+                now=now,
+            )
+
+        if ip and self._is_transport_error(ec):
+            self._failed_ip_urls[ip] = ip_urls_after
+            if ip_open_until is not None:
+                self.store.open_circuit(
+                    Scope.IP.value,
+                    ip,
+                    open_until=ip_open_until,
+                    error_class=ec.value,
+                    now=now,
+                )
+
+        report.probed += 1
         self._completed_this_run.add(key)
         report.failed += 1
         self._bump_error(report, ec)
         if host:
             self._failed_host_urls.setdefault(host, set()).add(url)
 
-        # Re-open clears half-open ownership; release any remaining held slots.
-        self._half_open_held = [
-            pair for pair in self._half_open_held
-            if not (
-                (pair[0] == Scope.URL.value and pair[1] == url)
-                or (pair[0] == Scope.HOST.value and pair[1] == host)
-                or (pair[0] == Scope.IP.value and pair[1] == ip)
-            )
-        ]
-        self._release_half_open_held(now=now)
+        # Re-open clears half-open ownership; release any remaining held slots
+        # for this worker only.
+        self._release_half_open_held(token, now=now)
 
         # Stale retention: a failed revalidation keeps last-known-good and
         # re-announces it flagged stale while inside stale_grace_seconds.
@@ -1320,7 +1409,7 @@ class ScanScheduler:
             age = now - reference_time
             if self.stale_grace_seconds <= 0 or age <= self.stale_grace_seconds:
                 report.stale_served += 1
-                stale_item = self.store.get_item(key) or prior
+                stale_item = self.store.get_item(key) or item
                 stale_result = dict(prior_result)
                 stale_result["stale"] = True
                 # Announce a copy carrying the stale last-known-good result;

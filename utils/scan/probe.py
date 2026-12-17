@@ -88,11 +88,6 @@ def _is_valid_http_url(url: str) -> bool:
     return parts.scheme.lower() in ("http", "https") and bool(parts.netloc)
 
 
-def _parse_retry_after(value: Any, *, now: float | None = None) -> float | None:
-    """Parse Retry-After via the shared contract in :mod:`utils.scan.errors`."""
-    return _errors.parse_retry_after(value, now=now)
-
-
 # ---------------------------------------------------------------------------
 # HTTP status classification
 # ---------------------------------------------------------------------------
@@ -118,7 +113,7 @@ def _status_failure(
     error_class = _status_error_class(status)
     retry_after = None
     if error_class is ErrorClass.HTTP_RATE_LIMIT:
-        retry_after = _parse_retry_after(
+        retry_after = _errors.parse_retry_after(
             _header(headers, "Retry-After"), now=now
         )
     return error_class, stage, retry_after

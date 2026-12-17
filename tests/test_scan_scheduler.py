@@ -1255,7 +1255,7 @@ async def test_cancelled_half_open_probe_releases_trial_slot(store, clock):
     await started.wait()
     health = store.get_scope_health(Scope.HOST, "host.test")
     assert health.state == CIRCUIT_HALF_OPEN
-    assert health.half_open_owner == "scheduler"
+    assert health.half_open_owner.startswith("scheduler:")
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -1687,3 +1687,344 @@ async def test_default_run_returns_immediately_when_idle(store, clock):
     report = await asyncio.wait_for(scheduler.run(), timeout=2.0)
     assert report.probed == 0
     assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# mark_failed commit-before-callback (lease lost)
+# ---------------------------------------------------------------------------
+
+class _StoreProxy:
+    """Forwards to a real store but lets a test override selected methods."""
+
+    def __init__(self, real):
+        self._real = real
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def mark_failed(self, *args, **kwargs):
+        return False
+
+
+@pytest.mark.asyncio
+async def test_health_failure_not_committed_skips_callback_and_counts(store, clock):
+    async def behaviour(url, headers):
+        return fail(url, ErrorClass.CONNECT_REFUSED)
+
+    prober, calls, _ = make_prober(behaviour)
+    seen = []
+    proxy = _StoreProxy(store)
+    scheduler = make_scheduler(
+        proxy, prober, clock, result_callback=lambda item, outcome: seen.append(item)
+    )
+    units = scheduler.add_refs([ref("news", "A", "http://lost.test/a")])
+    report = await scheduler.run()
+    assert len(calls) == 1
+    assert seen == []
+    assert report.failed == 0
+    assert report.probed == 0
+    assert report.errors_by_class == {}
+    assert report.stale_served == 0
+    # No circuit or failure evidence mutated on the unowned item.
+    assert store.list_scope_health() == []
+    assert scheduler._failed_host_urls == {}
+    item = store.get_item(units[0].unit_key)
+    assert item.state == "leased"
+    assert item.failures == 0 and item.attempts == 0
+    assert item.lease_owner == "scheduler"
+
+
+@pytest.mark.asyncio
+async def test_health_failure_not_committed_releases_own_half_open_slot(store, clock):
+    store.open_circuit(Scope.HOST, "lost.test", open_until=clock() + 10.0)
+    clock.advance(11)
+
+    async def behaviour(url, headers):
+        return fail(url, ErrorClass.CONNECT_REFUSED)
+
+    prober, calls, _ = make_prober(behaviour)
+    proxy = _StoreProxy(store)
+    scheduler = make_scheduler(proxy, prober, clock)
+    scheduler.add_refs([ref("news", "A", "http://lost.test/a")])
+    report = await scheduler.run()
+    assert report.failed == 0
+    health = store.get_scope_health(Scope.HOST, "lost.test")
+    assert health.state == CIRCUIT_HALF_OPEN
+    assert health.half_open_owner is None
+    assert scheduler._half_open_held == {}
+
+
+# ---------------------------------------------------------------------------
+# Per-worker half-open ownership
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_two_concurrent_half_open_probes_cancel_one_keeps_other_slot(store, clock):
+    store.open_circuit(Scope.HOST, "h1.test", open_until=clock() + 10.0)
+    store.open_circuit(Scope.HOST, "h2.test", open_until=clock() + 10.0)
+    clock.advance(11)
+
+    gates = {"h1.test": asyncio.Event(), "h2.test": asyncio.Event()}
+    started: dict[str, asyncio.Task] = {}
+    both = asyncio.Event()
+
+    async def behaviour(url, headers):
+        host = url.split("//")[1].split("/")[0]
+        started[host] = asyncio.current_task()
+        if len(started) == 2:
+            both.set()
+        await gates[host].wait()
+        return ok(url)
+
+    prober, calls, _ = make_prober(behaviour)
+    scheduler = make_scheduler(store, prober, clock, max_concurrency=2)
+    u1 = scheduler.add_refs([ref("news", "A", "http://h1.test/a")])[0]
+    u2 = scheduler.add_refs([ref("news", "B", "http://h2.test/a")])[0]
+    task = asyncio.create_task(scheduler.run())
+    await asyncio.wait_for(both.wait(), timeout=2.0)
+
+    h1 = store.get_scope_health(Scope.HOST, "h1.test")
+    h2 = store.get_scope_health(Scope.HOST, "h2.test")
+    assert h1.state == CIRCUIT_HALF_OPEN and h2.state == CIRCUIT_HALF_OPEN
+    assert h1.half_open_owner and h2.half_open_owner
+    assert h1.half_open_owner != h2.half_open_owner
+    h2_owner = h2.half_open_owner
+
+    # Cancel only the h1 worker.
+    started["h1.test"].cancel()
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if store.get_scope_health(Scope.HOST, "h1.test").half_open_owner is None:
+            break
+    h1 = store.get_scope_health(Scope.HOST, "h1.test")
+    h2 = store.get_scope_health(Scope.HOST, "h2.test")
+    assert h1.state == CIRCUIT_HALF_OPEN and h1.half_open_owner is None
+    assert h2.state == CIRCUIT_HALF_OPEN
+    assert h2.half_open_owner == h2_owner
+    # h2's slot is still held: a new probe for that host is refused (deferred).
+    assert store.acquire_half_open(
+        Scope.HOST.value, "h2.test", "new-owner", now=clock(),
+        lease_seconds=30.0, limit=1,
+    ) is False
+    # The cancelled h1 unit is pending without penalty.
+    h1_item = store.get_item(u1.unit_key)
+    assert h1_item.state == ITEM_PENDING and h1_item.attempts == 0
+
+    gates["h1.test"].set()
+    gates["h2.test"].set()
+    await asyncio.wait_for(task, timeout=2.0)
+    assert store.get_scope_health(Scope.HOST, "h2.test").state == CIRCUIT_CLOSED
+    assert store.get_item(u2.unit_key).state == ITEM_DONE
+
+
+@pytest.mark.asyncio
+async def test_success_closes_only_its_own_half_open_circuit(store, clock):
+    store.open_circuit(Scope.HOST, "h1.test", open_until=clock() + 10.0)
+    store.open_circuit(Scope.HOST, "h2.test", open_until=clock() + 10.0)
+    clock.advance(11)
+
+    h2_gate = asyncio.Event()
+    h2_started = asyncio.Event()
+    started_urls: list[str] = []
+
+    async def behaviour(url, headers):
+        started_urls.append(url)
+        if "h2.test" in url:
+            h2_started.set()
+            await h2_gate.wait()
+            return ok(url)
+        return ok(url)
+
+    prober, calls, _ = make_prober(behaviour)
+    scheduler = make_scheduler(store, prober, clock, max_concurrency=2)
+    u1 = scheduler.add_refs([ref("news", "A", "http://h1.test/a")])[0]
+    u2 = scheduler.add_refs([ref("news", "B", "http://h2.test/a")])[0]
+    task = asyncio.create_task(scheduler.run())
+    await asyncio.wait_for(h2_started.wait(), timeout=2.0)
+    # Let the fast h1 worker finish and apply its success.
+    for _ in range(40):
+        await asyncio.sleep(0)
+        if store.get_item(u1.unit_key).state == ITEM_DONE:
+            break
+    assert store.get_item(u1.unit_key).state == ITEM_DONE
+    assert store.get_scope_health(Scope.HOST, "h1.test").state == CIRCUIT_CLOSED
+    # h2's half-open circuit is owned by another in-flight worker: untouched.
+    h2 = store.get_scope_health(Scope.HOST, "h2.test")
+    assert h2.state == CIRCUIT_HALF_OPEN
+    assert h2.half_open_owner is not None
+    h2_gate.set()
+    await asyncio.wait_for(task, timeout=2.0)
+    assert store.get_scope_health(Scope.HOST, "h2.test").state == CIRCUIT_CLOSED
+    assert store.get_item(u2.unit_key).state == ITEM_DONE
+
+
+@pytest.mark.asyncio
+async def test_local_error_releases_only_its_own_half_open_slot(store, clock):
+    store.open_circuit(Scope.HOST, "h1.test", open_until=clock() + 10.0)
+    store.open_circuit(Scope.HOST, "h2.test", open_until=clock() + 10.0)
+    clock.advance(11)
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    started_urls = []
+
+    async def behaviour(url, headers):
+        started_urls.append(url)
+        if "h2.test" in url:
+            started.set()
+            await gate.wait()
+            return ok(url)
+        return fail(url, ErrorClass.LOCAL_TIMEOUT)
+
+    prober, calls, _ = make_prober(behaviour)
+    scheduler = make_scheduler(store, prober, clock, max_concurrency=2)
+    scheduler.add_refs(
+        [
+            ref("news", "A", "http://h1.test/a"),
+            ref("news", "B", "http://h2.test/a"),
+        ]
+    )
+    task = asyncio.create_task(scheduler.run())
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    for _ in range(40):
+        await asyncio.sleep(0)
+        h1 = store.get_scope_health(Scope.HOST, "h1.test")
+        if h1.half_open_owner is None:
+            break
+    h1 = store.get_scope_health(Scope.HOST, "h1.test")
+    h2 = store.get_scope_health(Scope.HOST, "h2.test")
+    assert h1.state == CIRCUIT_HALF_OPEN and h1.half_open_owner is None
+    assert h2.state == CIRCUIT_HALF_OPEN
+    assert h2.half_open_owner is not None
+    gate.set()
+    report = await asyncio.wait_for(task, timeout=2.0)
+    assert report.cancelled == 1
+    assert store.get_scope_health(Scope.HOST, "h2.test").state == CIRCUIT_CLOSED
+
+
+@pytest.mark.asyncio
+async def test_success_on_one_url_keeps_other_failed_url_evidence(store, clock):
+    async def behaviour(url, headers):
+        if url.endswith("/a"):
+            return ok(url)
+        return fail(url, ErrorClass.HTTP_SERVER)
+
+    prober, calls, _ = make_prober(behaviour)
+    scheduler = make_scheduler(store, prober, clock, urls_limit=0)
+    # Make /b fail first so its URL failure evidence is recorded.
+    scheduler.add_refs([ref("news", "B", "http://host.test/b")])
+    first = await scheduler.run()
+    assert first.failed == 1
+    assert scheduler._failed_host_urls.get("host.test") == {"http://host.test/b"}
+
+    # Now add /a and run again at the same clock: /b is still backing off, so
+    # only /a is claimed and succeeds.
+    scheduler.add_refs([ref("news", "A", "http://host.test/a")])
+    second = await scheduler.run()
+    assert "http://host.test/a" in scheduler._completed_this_run
+    assert scheduler._failed_host_urls.get("host.test") == {"http://host.test/b"}
+
+
+@pytest.mark.asyncio
+async def test_local_error_defers_next_run_at_same_instant(store, clock):
+    async def behaviour(url, headers):
+        return fail(url, ErrorClass.LOCAL_TIMEOUT)
+
+    prober, calls, _ = make_prober(behaviour)
+    scheduler = make_scheduler(store, prober, clock)
+    units = scheduler.add_refs([ref("news", "A", "http://local.test/a")])
+    first = await scheduler.run()
+    assert first.probed == 0 and first.cancelled == 1
+    assert first.next_retry_at is not None and first.next_retry_at > clock()
+    assert len(calls) == 1
+
+    # Same clock instant: local error must not immediately re-probe.
+    second = await scheduler.run()
+    assert second.probed == 0 and len(calls) == 1
+    assert second.next_retry_at is not None and second.next_retry_at > clock()
+    item = store.get_item(units[0].unit_key)
+    assert item.attempts == 0 and item.failures == 0
+    assert item.state == ITEM_PENDING
+
+    # After the short deferral elapses it is probed again.
+    clock.advance(60)
+    third = await scheduler.run()
+    assert len(calls) == 2
+    assert third.probed == 0 and third.cancelled == 1
+
+
+@pytest.mark.asyncio
+async def test_open_circuit_without_open_until_is_eligible_half_open(store, clock):
+    store.open_circuit(Scope.HOST, "host.test", open_until=None, error_class="connect_timeout")
+    prober, calls, _ = make_prober()
+    scheduler = make_scheduler(store, prober, clock)
+    scheduler.add_refs([ref("news", "A", "http://host.test/a")])
+    report = await scheduler.run()
+    assert report.probed == 1 and report.succeeded == 1
+    assert len(calls) == 1
+    assert store.get_scope_health(Scope.HOST, "host.test").state == CIRCUIT_CLOSED
+
+
+# ---------------------------------------------------------------------------
+# Shared session / semaphores forwarding
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_scheduler_forwards_shared_session_and_semaphores(store, clock):
+    shared_session = SimpleNamespace(name="shared-session")
+    http_sem = asyncio.Semaphore(3)
+    probe_sem = asyncio.Semaphore(4)
+    captured = []
+
+    async def prober(
+        url,
+        headers=None,
+        *,
+        timeout=None,
+        session=None,
+        http_semaphore=None,
+        probe_semaphore=None,
+        filter_resolution=None,
+    ):
+        captured.append(
+            (session, http_semaphore, probe_semaphore)
+        )
+        return ok(url)
+
+    scheduler = make_scheduler(
+        store,
+        prober,
+        clock,
+        session=shared_session,
+        http_semaphore=http_sem,
+        probe_semaphore=probe_sem,
+    )
+    scheduler.add_refs([ref("news", "A", "http://host.test/a")])
+    await scheduler.run()
+    assert captured == [(shared_session, http_sem, probe_sem)]
+    # The scheduler must not close or replace a borrowed session.
+    assert scheduler._session is shared_session
+
+
+@pytest.mark.asyncio
+async def test_two_arg_prober_supported_even_with_scheduler_session(store, clock):
+    shared_session = SimpleNamespace(name="shared-session")
+    calls = []
+
+    async def simple_prober(url, headers=None):
+        calls.append((url, headers))
+        return ok(url)
+
+    scheduler = make_scheduler(store, simple_prober, clock, session=shared_session)
+    scheduler.add_refs([ref("news", "A", "http://host.test/a")])
+    report = await scheduler.run()
+    assert report.succeeded == 1
+    assert calls == [("http://host.test/a", None)]
+
+
+@pytest.mark.asyncio
+async def test_scheduler_session_none_by_default(store, clock):
+    prober, calls, _ = make_prober()
+    scheduler = make_scheduler(store, prober, clock)
+    scheduler.add_refs([ref("news", "A", "http://host.test/a")])
+    await scheduler.run()
+    assert calls[0]["session"] is None

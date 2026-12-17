@@ -934,7 +934,10 @@ class ScanStateStore:
             state = row["state"]
             if state == CIRCUIT_OPEN:
                 open_until = row["open_until"]
-                if open_until is None or open_until > at:
+                # An open circuit without a deadline is treated as
+                # cooldown-elapsed (eligible for a half-open trial), matching
+                # the scheduler's gate in ``_check_circuits``.
+                if open_until is not None and open_until > at:
                     return False
                 # Cooldown elapsed: promote to half-open for this trial.
                 conn.execute(

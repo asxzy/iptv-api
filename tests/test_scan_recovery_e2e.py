@@ -1515,7 +1515,8 @@ async def test_breaker_half_open_through_scheduler_survives_restart(tmp_path):
         assert len(probed) == 1, "only one half-open probe may be in flight"
         health_half = store.get_scope_health(Scope.HOST, host)
         assert health_half.state == CIRCUIT_HALF_OPEN
-        assert health_half.half_open_owner == "scheduler"
+        assert health_half.half_open_owner is not None
+        assert health_half.half_open_owner.startswith("scheduler")
         gate.set()
         report2 = await task
         assert report2.probed == 1 and report2.succeeded == 1
