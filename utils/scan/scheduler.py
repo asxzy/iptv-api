@@ -21,6 +21,12 @@ Owns all URL probes for one scan run:
 * **Early stop** -- once a channel has ``urls_limit`` valid results, its
   remaining unprobed units are skipped (a unit shared with a still-hungry
   channel keeps being scanned).
+* **Streaming input** -- :meth:`ScanScheduler.run` with
+  ``wait_for_input=True`` keeps the run alive while input is open: when no
+  item is claimable and no probe is in flight it waits for :meth:`add_refs`
+  or the stop signal instead of returning.  :meth:`close_input` ends the
+  stream once all registered work is drained, and :meth:`add_refs` reopens a
+  previously closed input.
 
 Callback contract
 -----------------
@@ -43,7 +49,9 @@ Quality-rejected results are stored and announced but do not fill the quota.
 Reporting choices
 -----------------
 * ``skipped_fresh`` -- registered units whose store item was already ``done``
-  and not due (fresh TTL, or completed with no TTL) when the run started.
+  and still inside a positive TTL (fresh) when the run started.  With
+  ``ttl_seconds <= 0`` completed items are immediately re-due on a later run
+  and never count as fresh.
 * ``deferred_cooldown`` -- claimed items that were not probed because a circuit
   was open/half-open (lease released, no penalty, ``next_retry_at``/in-memory
   deferral set to the earliest moment the item may retry).
@@ -79,6 +87,7 @@ from utils.scan.contracts import (
     RunReport,
     ScanItem,
     Scope,
+    ScopeHealth,
     is_local_error,
     is_quality_error,
 )
@@ -181,6 +190,9 @@ class ScanScheduler:
         ttl_seconds: float | None = None,
         stale_grace_seconds: float | None = None,
         urls_limit: int | None = None,
+        half_open_limit: int | None = None,
+        backoff_base: float | None = None,
+        backoff_max: float | None = None,
         sleep: Callable[[float], Any] | None = None,
     ) -> None:
         self.store = store
@@ -249,9 +261,26 @@ class ScanScheduler:
         self.ip_promote_after = max(
             1, int(_config_value(cfg, "scan_ip_promote_after", 3))
         )
-        self.half_open_limit = max(
-            1, int(_config_value(cfg, "scan_half_open_limit", 1))
-        )
+        if half_open_limit is not None:
+            self.half_open_limit = max(1, int(half_open_limit))
+        else:
+            self.half_open_limit = max(
+                1, int(_config_value(cfg, "scan_half_open_limit", 1))
+            )
+        if backoff_base is not None:
+            self.backoff_base = max(0.0, float(backoff_base))
+        else:
+            self.backoff_base = max(
+                0.0,
+                float(_config_value(cfg, "scan_backoff_base", 0.0) or 0.0),
+            )
+        if backoff_max is not None:
+            self.backoff_max = max(0.0, float(backoff_max))
+        else:
+            self.backoff_max = max(
+                0.0,
+                float(_config_value(cfg, "scan_backoff_max", 0.0) or 0.0),
+            )
         self.timeout = _config_value(cfg, "speed_test_timeout", 10)
         self._filter_resolution = None
 
@@ -267,6 +296,7 @@ class ScanScheduler:
         self._quota_counts: dict[tuple[str, str], int] = {}
         self._wake = asyncio.Event()
         self._deferred_this_run: set[str] = set()
+        self._completed_this_run: set[str] = set()
         self._closed = False
         self._stopped_reason: str | None = None
         self._run_semaphore: asyncio.Semaphore | None = None
@@ -304,10 +334,14 @@ class ScanScheduler:
         into one unit; refs for an already-registered unit are appended to it.
         Each unit's item is upserted into the store (existing progress and
         results are preserved).
+
+        Adding refs reopens the input stream (clears the flag set by
+        :meth:`close_input`), waking a :meth:`run` that is waiting for input.
         """
         refs = list(refs)
         if not refs:
             return []
+        self._closed = False
         built = build_units(refs, now=self.clock())
         affected: list[ScanUnit] = []
         for unit in built:
@@ -372,7 +406,12 @@ class ScanScheduler:
                 task.cancel()
 
     def close_input(self) -> None:
-        """Signal that no further refs will be added (used by streaming callers)."""
+        """Signal that no further refs will be added (used by streaming callers).
+
+        A :meth:`run` started with ``wait_for_input=True`` returns once the
+        input is closed and all registered work has been drained.  A later
+        :meth:`add_refs` reopens the input.
+        """
         self._closed = True
         self._wake.set()
 
@@ -391,6 +430,7 @@ class ScanScheduler:
         max_items: int | None = None,
         duration: float | None = None,
         until_idle: bool = True,
+        wait_for_input: bool = False,
     ) -> RunReport:
         """Process due scan items and return a :class:`RunReport`.
 
@@ -399,6 +439,15 @@ class ScanScheduler:
         ``max_items`` caps how many items are probed in this run; ``duration``
         caps wall-clock elapsed time measured on the injected clock.  Cancelling
         the task releases all leases and re-raises ``CancelledError``.
+
+        ``wait_for_input=True`` (only with ``until_idle=True``) turns the call
+        into a streaming runner: when nothing is claimable and no probe is in
+        flight while the input is still open (see :meth:`close_input` /
+        :meth:`add_refs`), it awaits new refs or a stop request without
+        polling, then continues.  It returns once :meth:`close_input` has been
+        called and all work is drained, or when stopped via :meth:`stop` /
+        ``stop_event``.  The default ``wait_for_input=False`` returns as soon
+        as the due work is done.
         """
         report = RunReport(total_items=len(self._units))
         started_at = self.clock()
@@ -407,7 +456,9 @@ class ScanScheduler:
         probed_this_run = 0
         report.skipped_fresh = self._count_fresh_units()
         deferred_this_run = self._deferred_this_run = set()
+        completed_this_run = self._completed_this_run = set()
         skipped_quota_this_run: set[str] = set()
+        unregistered_this_run: set[str] = set()
         try:
             while True:
                 if self._should_stop():
@@ -420,7 +471,13 @@ class ScanScheduler:
                 now = self.clock()
                 # Claim enough rows to see past items deferred earlier in this
                 # run (they stay due in the store; we never touch their health).
-                claim_limit = batch_limit + len(deferred_this_run) + len(skipped_quota_this_run)
+                claim_limit = (
+                    batch_limit
+                    + len(deferred_this_run)
+                    + len(skipped_quota_this_run)
+                    + len(completed_this_run)
+                    + len(unregistered_this_run)
+                )
                 claimed = self.store.claim_due(
                     self.owner,
                     now=now,
@@ -433,13 +490,28 @@ class ScanScheduler:
                         continue
                     if not until_idle:
                         break
+                    if self._should_stop():
+                        break
                     if self._wake.is_set():
+                        continue
+                    if wait_for_input and not self._closed:
+                        await self._wait_for_wake_or_stop()
                         continue
                     break
                 progressed = False
                 for item in claimed:
                     key = item.unit_key
-                    if key in deferred_this_run or key in skipped_quota_this_run:
+                    if key not in self._units:
+                        # Another producer's / previous run's item not
+                        # registered with this scheduler: leave it alone.
+                        self._release_quietly(key)
+                        unregistered_this_run.add(key)
+                        continue
+                    if (
+                        key in deferred_this_run
+                        or key in skipped_quota_this_run
+                        or key in completed_this_run
+                    ):
                         self._release_quietly(key)
                         continue
                     if self._should_stop():
@@ -479,7 +551,12 @@ class ScanScheduler:
                 if not progressed and not self._tasks:
                     # Everything claimable was already deferred/skipped in this
                     # run: nothing more can happen without the clock advancing.
+                    if self._should_stop():
+                        break
                     if self._wake.is_set():
+                        continue
+                    if wait_for_input and not self._closed:
+                        await self._wait_for_wake_or_stop()
                         continue
                     break
             if self._tasks:
@@ -508,6 +585,24 @@ class ScanScheduler:
             self._tasks = set(pending)
             for task in done:
                 self._consume_task_result(task)
+
+    async def _wait_for_wake_or_stop(self) -> None:
+        """Await new input (:attr:`_wake`) or a stop request, then return.
+
+        Used by streaming runs (``wait_for_input=True``) while idle.  The
+        waiter tasks are always cancelled/awaited before returning so no
+        stray tasks or warnings leak between loop iterations.
+        """
+        waiters: list[asyncio.Task] = [asyncio.ensure_future(self._wake.wait())]
+        if self.stop_event is not None and not self.stop_event.is_set():
+            waiters.append(asyncio.ensure_future(self.stop_event.wait()))
+        try:
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in waiters:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
 
     def _consume_task_result(self, task: asyncio.Task) -> None:
         try:
@@ -573,6 +668,7 @@ class ScanScheduler:
                     self.owner,
                     now=now,
                     lease_seconds=self.lease_seconds,
+                    limit=self.half_open_limit,
                 ):
                     acquired.append((scope, scope_key))
                 else:
@@ -623,13 +719,9 @@ class ScanScheduler:
                 else:
                     decision.half_open_scopes.append((scope, scope_key))
             elif health.state == CIRCUIT_HALF_OPEN:
-                half_until = health.half_open_until
-                if half_until is not None and half_until > now:
-                    # Another probe holds the trial slot; treat as blocked.
-                    decision.blocked = True
-                    earliest = half_until if earliest is None else min(earliest, half_until)
-                else:
-                    decision.half_open_scopes.append((scope, scope_key))
+                # Let the store decide whether a trial slot is available
+                # (respecting scan_half_open_limit); a refusal defers below.
+                decision.half_open_scopes.append((scope, scope_key))
         if decision.blocked:
             decision.retry_at = earliest if earliest is not None else now + self._min_backoff()
         return decision
@@ -698,7 +790,7 @@ class ScanScheduler:
         return False
 
     def _count_fresh_units(self) -> int:
-        if not self._units:
+        if not self._units or self.ttl_seconds <= 0:
             return 0
         now = self.clock()
         fresh = 0
@@ -942,9 +1034,13 @@ class ScanScheduler:
         )
         if not committed:
             return
+        self._completed_this_run.add(key)
         report.succeeded += 1
-        self._record_quota_success(item, outcome)
-        self._close_circuits_on_success(item, decision, outcome, now=now)
+        if not outcome.is_quality_failure:
+            # Quality rejections are completed results, but must never close
+            # or reset breaker health (they are not availability evidence).
+            self._record_quota_success(item, outcome)
+            self._close_circuits_on_success(item, decision, outcome, now=now)
         self._release_half_open_held(now=now)
         stored = self.store.get_item(key) or item
         await self._invoke_callback(stored, outcome)
@@ -968,13 +1064,11 @@ class ScanScheduler:
         )
         if not committed:
             return
+        self._completed_this_run.add(key)
         report.failed += 1
         self._bump_error(report, outcome.error_class)
-        # Quality never updates breakers; a half-open trial not touching a
-        # breaker should still close the trial slot, otherwise it would stay
-        # half-open forever.  Treat quality-ok as a successful probe for the
-        # circuit trial (without recording any host/URL failure).
-        self._close_half_open_trials(item, decision, now=now)
+        # Quality never updates or closes breakers; just release the held
+        # half-open trial slot so another probe may try later.
         self._release_half_open_held(now=now)
         stored = self.store.get_item(key) or item
         await self._invoke_callback(stored, outcome)
@@ -1202,6 +1296,7 @@ class ScanScheduler:
         self.store.mark_failed(
             key, self.owner, ec.value, next_retry_at, now=now
         )
+        self._completed_this_run.add(key)
         report.failed += 1
         self._bump_error(report, ec)
         if host:
@@ -1242,8 +1337,6 @@ class ScanScheduler:
         # failure evidence so escalation and observability see it, without
         # opening a URL circuit (the host circuit covers it).
         health = self.store.get_scope_health(Scope.URL.value, url)
-        from utils.scan.contracts import ScopeHealth  # local import keeps top clean
-
         if health is None:
             health = ScopeHealth(scope=Scope.URL.value, key=url, failures=0)
         health.failures = failures
@@ -1285,7 +1378,22 @@ class ScanScheduler:
                 key=key,
                 retry_after=retry_after,
                 now=now,
+                base_backoff=self.backoff_base or None,
+                max_backoff=self.backoff_max or None,
             )
+        except TypeError:
+            # Custom policy objects with the legacy signature (no bounds).
+            try:
+                delay = self.policy.backoff_delay(
+                    ec,
+                    max(1, int(failures)),
+                    scope=scope,
+                    key=key,
+                    retry_after=retry_after,
+                    now=now,
+                )
+            except Exception:
+                delay = 60.0
         except Exception:
             delay = 60.0
         return max(0.0, float(delay or 0.0))

@@ -31,7 +31,6 @@ SCAN_KEYS = (
     "scan_ip_promote_after",
     "scan_half_open_limit",
     "scan_source_quarantine_seconds",
-    "scan_exploration_quota",
     "scan_source_snapshot_ttl_seconds",
 )
 
@@ -59,13 +58,12 @@ def test_defaults_with_empty_config():
     assert cfg.scan_heartbeat_seconds == 15
     assert cfg.scan_ttl_seconds == 0, "0 means TTL skipping is disabled by default"
     assert cfg.scan_stale_grace_seconds == 86400
-    assert cfg.scan_backoff_base == 60
-    assert cfg.scan_backoff_max == 86400
+    assert cfg.scan_backoff_base == 0
+    assert cfg.scan_backoff_max == 0
     assert cfg.scan_host_promote_after == 2
     assert cfg.scan_ip_promote_after == 3
     assert cfg.scan_half_open_limit == 1
     assert cfg.scan_source_quarantine_seconds == 1800
-    assert cfg.scan_exploration_quota == 0.1
     assert cfg.scan_source_snapshot_ttl_seconds == 1800
 
 
@@ -82,7 +80,6 @@ def test_numeric_types_are_consistent():
         cfg.scan_source_snapshot_ttl_seconds,
     ):
         assert isinstance(value, (int, float)), value
-    assert isinstance(cfg.scan_exploration_quota, float)
     assert isinstance(cfg.scan_host_promote_after, int)
     assert isinstance(cfg.scan_ip_promote_after, int)
     assert isinstance(cfg.scan_half_open_limit, int)
@@ -107,7 +104,6 @@ def test_valid_values_are_parsed():
             "scan_ip_promote_after": "7",
             "scan_half_open_limit": "4",
             "scan_source_quarantine_seconds": "600",
-            "scan_exploration_quota": "0.25",
             "scan_source_snapshot_ttl_seconds": "900",
         }
     )
@@ -124,7 +120,6 @@ def test_valid_values_are_parsed():
     assert cfg.scan_ip_promote_after == 7
     assert cfg.scan_half_open_limit == 4
     assert cfg.scan_source_quarantine_seconds == 600
-    assert cfg.scan_exploration_quota == 0.25
     assert cfg.scan_source_snapshot_ttl_seconds == 900
 
 
@@ -188,7 +183,6 @@ def test_invalid_numbers_fall_back(raw):
             "scan_ip_promote_after": raw,
             "scan_half_open_limit": raw,
             "scan_source_quarantine_seconds": raw,
-            "scan_exploration_quota": raw,
             "scan_source_snapshot_ttl_seconds": raw,
         }
     )
@@ -196,13 +190,12 @@ def test_invalid_numbers_fall_back(raw):
     assert cfg.scan_heartbeat_seconds == 15
     assert cfg.scan_ttl_seconds == 0
     assert cfg.scan_stale_grace_seconds == 86400
-    assert cfg.scan_backoff_base == 60
-    assert cfg.scan_backoff_max == 86400
+    assert cfg.scan_backoff_base == 0
+    assert cfg.scan_backoff_max == 0
     assert cfg.scan_host_promote_after == 2
     assert cfg.scan_ip_promote_after == 3
     assert cfg.scan_half_open_limit == 1
     assert cfg.scan_source_quarantine_seconds == 1800
-    assert cfg.scan_exploration_quota == 0.1
     assert cfg.scan_source_snapshot_ttl_seconds == 1800
 
 
@@ -232,16 +225,18 @@ def test_stale_grace_negative_clamps_to_zero():
     assert make_manager({"scan_stale_grace_seconds": "0"}).scan_stale_grace_seconds == 0
 
 
-def test_backoff_values_must_be_positive():
-    assert make_manager({"scan_backoff_base": "0"}).scan_backoff_base == 60
-    assert make_manager({"scan_backoff_base": "-10"}).scan_backoff_base == 60
-    assert make_manager({"scan_backoff_max": "0"}).scan_backoff_max == 86400
-    assert make_manager({"scan_backoff_max": "-10"}).scan_backoff_max == 86400
+def test_backoff_zero_means_builtin_policy_and_negative_falls_back():
+    assert make_manager({"scan_backoff_base": "0"}).scan_backoff_base == 0
+    assert make_manager({"scan_backoff_base": "-10"}).scan_backoff_base == 0
+    assert make_manager({"scan_backoff_max": "0"}).scan_backoff_max == 0
+    assert make_manager({"scan_backoff_max": "-10"}).scan_backoff_max == 0
 
 
-def test_backoff_max_is_at_least_base():
+def test_backoff_bounds_are_independent_floor_and_cap():
     cfg = make_manager({"scan_backoff_base": "600", "scan_backoff_max": "60"})
-    assert cfg.scan_backoff_max >= cfg.scan_backoff_base
+    assert cfg.scan_backoff_base == 600
+    assert cfg.scan_backoff_max == 60
+    assert make_manager({"scan_backoff_base": "5", "scan_backoff_max": "30"}).scan_backoff_max == 30
 
 
 def test_promote_thresholds_and_half_open_minimum():
@@ -257,14 +252,6 @@ def test_quarantine_and_snapshot_ttl_negative_clamp_to_zero():
     assert make_manager({"scan_source_quarantine_seconds": "-1"}).scan_source_quarantine_seconds == 0
     assert make_manager({"scan_source_quarantine_seconds": "0"}).scan_source_quarantine_seconds == 0
     assert make_manager({"scan_source_snapshot_ttl_seconds": "-1"}).scan_source_snapshot_ttl_seconds == 0
-
-
-def test_exploration_quota_clamped_to_unit_interval():
-    assert make_manager({"scan_exploration_quota": "-0.5"}).scan_exploration_quota == 0.0
-    assert make_manager({"scan_exploration_quota": "0"}).scan_exploration_quota == 0.0
-    assert make_manager({"scan_exploration_quota": "1"}).scan_exploration_quota == 1.0
-    assert make_manager({"scan_exploration_quota": "1.5"}).scan_exploration_quota == 1.0
-    assert make_manager({"scan_exploration_quota": "2"}).scan_exploration_quota == 1.0
 
 
 def test_state_db_path_blank_falls_back_and_whitespace_stripped():
@@ -333,8 +320,8 @@ def test_config_ini_defaults_match_property_fallbacks():
     assert section.getint("scan_ip_promote_after") == cfg.scan_ip_promote_after
     assert section.getint("scan_half_open_limit") == cfg.scan_half_open_limit
     assert section.getfloat("scan_source_quarantine_seconds") == cfg.scan_source_quarantine_seconds
-    assert section.getfloat("scan_exploration_quota") == cfg.scan_exploration_quota
     assert section.getfloat("scan_source_snapshot_ttl_seconds") == cfg.scan_source_snapshot_ttl_seconds
+    assert not parser.has_option("Settings", "scan_exploration_quota")
 
 
 def test_config_ini_still_loads_with_existing_manager():

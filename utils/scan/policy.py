@@ -281,8 +281,6 @@ def should_promote(
     ec = _resolve_class(error_class)
     if ec is None:
         ec = ErrorClass.UNKNOWN
-    if ec in QUALITY_ERRORS or ec in LOCAL_ERRORS:
-        return None
     if is_quality_error(ec) or is_local_error(ec):
         return None
     policy = POLICY_TABLE[ec]
@@ -321,19 +319,27 @@ def backoff_delay(
     key: str,
     retry_after: float | None = None,
     now: float | None = None,
+    base_backoff: float | None = None,
+    max_backoff: float | None = None,
 ) -> float:
     """Compute the retry delay in seconds for one failure.
 
     * ``failures <= 0`` is treated as 1.
-    * Base exponential is ``base_backoff * 2 ** (failures - 1)``, capped at
-      ``max_backoff``, then multiplied by a deterministic jitter factor in
+    * Base exponential is ``effective_base * 2 ** (failures - 1)``, capped at
+      ``effective_max``, then multiplied by a deterministic jitter factor in
       ``[0.75, 1.0]`` derived from ``(scope, key, failures)``, and clamped to
-      ``max_backoff``.  The jitter factor is pinned to the unclamped value, so
+      ``effective_max``.  The jitter factor is pinned to the unclamped value, so
       with the same key the raw ratio between two failure counts remains the
       pure exponential ratio until saturation.
+    * ``base_backoff`` / ``max_backoff`` are optional configured *bounds* over
+      the built-in per-error-class policy table: a positive ``base_backoff``
+      raises the base to ``max(policy.base_backoff, base_backoff)`` (a floor);
+      a positive ``max_backoff`` lowers the cap to
+      ``min(policy.max_backoff, max_backoff)``.  ``None`` or ``0`` keeps the
+      built-in table value unchanged.
     * Quality/local policies (``max_backoff == 0``) always return ``0.0``.
     * When the policy sets ``respect_retry_after`` and ``retry_after`` is not
-      None, the server hint wins: it is clamped to ``[0, max_backoff]`` (a
+      None, the server hint wins: it is clamped to ``[0, effective_max]`` (a
       past/negative hint becomes 0, no base minimum is added).
     * ``now`` is accepted for API compatibility with callers that pass a
       clock; the function is pure and does not read the wall clock.
@@ -355,6 +361,25 @@ def backoff_delay(
     if attempts < 1:
         attempts = 1
 
+    base = float(policy.base_backoff)
+    ceiling = float(policy.max_backoff)
+    try:
+        base_override = float(base_backoff) if base_backoff is not None else 0.0
+    except (TypeError, ValueError):
+        base_override = 0.0
+    try:
+        max_override = float(max_backoff) if max_backoff is not None else 0.0
+    except (TypeError, ValueError):
+        max_override = 0.0
+    if base_override == base_override and base_override > 0.0:
+        base = max(base, base_override)
+    if max_override == max_override and max_override > 0.0:
+        ceiling = min(ceiling, max_override)
+    if ceiling <= 0.0:
+        return 0.0
+    if base > ceiling:
+        base = ceiling
+
     if policy.respect_retry_after and retry_after is not None:
         try:
             hint = float(retry_after)
@@ -363,14 +388,13 @@ def backoff_delay(
         if hint is not None and hint == hint:  # not NaN
             if hint < 0.0:
                 hint = 0.0
-            return min(hint, policy.max_backoff)
+            return min(hint, ceiling)
 
-    ceiling = policy.max_backoff
     if attempts > 64:
         # Far beyond any usable backoff; avoid huge-int/float conversion.
         raw = ceiling
     else:
-        raw = policy.base_backoff * (2 ** (attempts - 1))
+        raw = base * (2 ** (attempts - 1))
     if raw > ceiling or raw != raw:
         raw = ceiling
     factor = _jitter_factor(scope_value, str(key), attempts)

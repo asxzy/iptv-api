@@ -539,3 +539,50 @@ def test_backoff_accepts_now_and_unknown_string_class():
     d = backoff_delay("something-unknown", 1, scope=Scope.URL, key="u")
     unknown_policy = policy_for(ErrorClass.UNKNOWN)
     assert 0.75 * unknown_policy.base_backoff <= d <= unknown_policy.max_backoff
+
+
+def test_backoff_configured_bounds_floor_and_cap():
+    ec = ErrorClass.CONNECT_TIMEOUT
+    for failures in (1, 2, 5, 50):
+        delay = backoff_delay(
+            ec, failures, scope=Scope.HOST, key="h", base_backoff=5.0, max_backoff=10.0
+        )
+        assert 0.0 < delay <= 10.0
+        assert delay >= 0.75 * 5.0 or delay == 10.0
+        assert delay >= 5.0 * 0.75
+    # Bounded by the cap even at huge failure counts.
+    capped = backoff_delay(
+        ec, 1000, scope=Scope.HOST, key="h", base_backoff=5.0, max_backoff=10.0
+    )
+    assert 7.5 <= capped <= 10.0
+
+    # 0 / None / 0 keeps today's exact table result.
+    baseline = backoff_delay(ec, 2, scope=Scope.URL, key="u")
+    assert backoff_delay(ec, 2, scope=Scope.URL, key="u", base_backoff=0, max_backoff=0) == baseline
+    assert backoff_delay(ec, 2, scope=Scope.URL, key="u", base_backoff=None, max_backoff=None) == baseline
+
+    # A base override only acts as a floor (never lowers the table base).
+    floor_only = backoff_delay(ec, 1, scope=Scope.URL, key="u", base_backoff=0.001)
+    assert floor_only == backoff_delay(ec, 1, scope=Scope.URL, key="u")
+
+    # Quality/local still return 0.0 even with bounds configured.
+    assert backoff_delay(
+        ErrorClass.LOW_SPEED, 1, scope=Scope.URL, key="u", base_backoff=5.0, max_backoff=10.0
+    ) == 0.0
+    assert backoff_delay(
+        ErrorClass.LOCAL_TIMEOUT, 1, scope=Scope.URL, key="u", base_backoff=5.0, max_backoff=10.0
+    ) == 0.0
+
+
+def test_backoff_retry_after_respects_configured_cap():
+    ec = ErrorClass.HTTP_RATE_LIMIT
+    assert backoff_delay(
+        ec, 1, scope=Scope.HOST, key="h", retry_after=120.0, base_backoff=5.0, max_backoff=30.0
+    ) == 30.0
+    assert backoff_delay(
+        ec, 1, scope=Scope.HOST, key="h", retry_after=12.0, base_backoff=5.0, max_backoff=30.0
+    ) == 12.0
+    # With no bounds the policy max_backoff (1 hour) applies as before.
+    assert backoff_delay(
+        ec, 1, scope=Scope.HOST, key="h", retry_after=999_999.0
+    ) == policy_for(ec).max_backoff
