@@ -2028,3 +2028,126 @@ async def test_scheduler_session_none_by_default(store, clock):
     scheduler.add_refs([ref("news", "A", "http://host.test/a")])
     await scheduler.run()
     assert calls[0]["session"] is None
+
+
+# ---------------------------------------------------------------------------
+# Promotion thresholds honour the built-in policy floor and count distinct
+# hosts for IP escalation.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_config_host_threshold_cannot_under_cut_policy_distinct_url_floor(store, clock):
+    """HTTP_NOT_FOUND requires two distinct URLs per policy even if config says 1."""
+    async def behaviour(url, headers):
+        return fail(url, ErrorClass.HTTP_NOT_FOUND)
+
+    prober, calls, _ = make_prober(behaviour)
+    scheduler = make_scheduler(
+        store,
+        prober,
+        clock,
+        config=FakeConfig(scan_host_promote_after=1),
+        max_concurrency=1,
+    )
+    scheduler.add_refs(
+        [
+            ref("news", "A", "http://host.test/one"),
+            ref("news", "B", "http://host.test/two"),
+            ref("news", "C", "http://host.test/three"),
+        ]
+    )
+    report = await scheduler.run()
+    # First failure does not open the host circuit (policy floor is 2 distinct
+    # URLs even though config says 1); the second does and defers the third.
+    assert report.probed == 2, "host circuit must not open on the first failure"
+    assert report.deferred_cooldown == 1
+    host = store.get_scope_health(Scope.HOST, "host.test")
+    assert host is not None and host.state == CIRCUIT_OPEN
+
+
+@pytest.mark.asyncio
+async def test_config_ip_threshold_keeps_policy_floor(store, clock):
+    """scan_ip_promote_after=1 still requires the policy's two distinct URLs/hosts."""
+    ip = "203.0.113.9"
+
+    async def behaviour(url, headers):
+        return fail(url, ErrorClass.CONNECT_TIMEOUT, resolved_ip=ip)
+
+    prober, calls, _ = make_prober(behaviour)
+    scheduler = make_scheduler(
+        store,
+        prober,
+        clock,
+        config=FakeConfig(scan_ip_promote_after=1, scan_host_promote_after=99),
+        max_concurrency=1,
+    )
+    scheduler.add_refs(
+        [
+            ref("news", "A", "http://a.test/one"),
+            ref("news", "B", "http://b.test/two"),
+        ]
+    )
+    report = await scheduler.run()
+    assert report.probed == 2
+    ip_health = store.get_scope_health(Scope.IP, ip)
+    assert ip_health is not None and ip_health.state == CIRCUIT_OPEN
+
+
+@pytest.mark.asyncio
+async def test_ip_circuit_counts_distinct_hosts_not_urls(store, clock):
+    """Two failing URLs on one host under one IP are one failed host, not two."""
+    ip = "203.0.113.11"
+
+    async def behaviour(url, headers):
+        return fail(url, ErrorClass.CONNECT_TIMEOUT, resolved_ip=ip)
+
+    prober, calls, _ = make_prober(behaviour)
+    scheduler = make_scheduler(
+        store,
+        prober,
+        clock,
+        config=FakeConfig(scan_ip_promote_after=2, scan_host_promote_after=99),
+        max_concurrency=1,
+    )
+    scheduler.add_refs(
+        [
+            ref("news", "A", "http://one.test/a"),
+            ref("news", "B", "http://one.test/b"),
+            ref("news", "C", "http://one.test/c"),
+        ]
+    )
+    report = await scheduler.run()
+    assert report.probed == 3
+    ip_health = store.get_scope_health(Scope.IP, ip)
+    assert ip_health is None or ip_health.state != CIRCUIT_OPEN
+
+
+@pytest.mark.asyncio
+async def test_ip_circuit_opens_after_two_distinct_hosts_on_same_ip(store, clock):
+    ip = "203.0.113.12"
+
+    async def behaviour(url, headers):
+        return fail(url, ErrorClass.CONNECT_TIMEOUT, resolved_ip=ip)
+
+    prober, calls, _ = make_prober(behaviour)
+    scheduler = make_scheduler(
+        store,
+        prober,
+        clock,
+        config=FakeConfig(scan_ip_promote_after=2, scan_host_promote_after=99),
+        max_concurrency=1,
+    )
+    scheduler.add_refs(
+        [
+            ref("news", "A", "http://first.test/a"),
+            ref("news", "B", "http://second.test/b"),
+            ref("news", "C", "http://third.test/c"),
+        ]
+    )
+    report = await scheduler.run()
+    # Without a resolver the third host cannot be mapped to the IP yet, so it
+    # is still probed; the IP circuit itself opened at the second failed host.
+    assert report.probed == 3
+    ip_health = store.get_scope_health(Scope.IP, ip)
+    assert ip_health is not None and ip_health.state == CIRCUIT_OPEN

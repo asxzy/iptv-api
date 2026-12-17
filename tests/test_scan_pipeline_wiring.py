@@ -345,3 +345,37 @@ async def test_second_update_round_builds_fresh_scheduler_and_session(tmp_path, 
     assert len(seen_sessions) == 4
     assert seen_sessions[0] is seen_sessions[1] is sessions[0]
     assert seen_sessions[2] is seen_sessions[3] is sessions[1]
+
+
+@pytest.mark.asyncio
+async def test_pipeline_prunes_stale_terminal_rows_before_closing_store(tmp_path):
+    """The persistent DB must not grow without bound: prune old terminal rows."""
+    from utils.scan.contracts import ITEM_DONE, ScanItem
+
+    now = 10_000_000.0  # 115 days on; default retention window is 30 days
+    store = ScanStateStore(str(tmp_path / "scan_state.db"), clock=lambda: now)
+    store.upsert_item(
+        ScanItem(
+            unit_key="http://ancient.example/old.ts",
+            url="http://ancient.example/old.ts",
+            state=ITEM_DONE,
+            result={"url": "http://ancient.example/old.ts", "speed": 1.0},
+            updated_at=1.0,
+            result_at=1.0,
+        )
+    )
+
+    async def prober(url, headers=None, **kwargs):
+        return _ok(url)
+
+    us, _ = _make_us(prober)
+    us.scan_clock = lambda: now
+    us.scan_store = store
+    await us.main()
+
+    assert us.scan_store is None
+    reopened = ScanStateStore(str(tmp_path / "scan_state.db"), clock=lambda: now)
+    try:
+        assert reopened.get_item("http://ancient.example/old.ts") is None
+    finally:
+        reopened.close()

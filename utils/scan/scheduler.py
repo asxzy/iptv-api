@@ -285,10 +285,11 @@ class ScanScheduler:
             )
         self.timeout = _config_value(cfg, "speed_test_timeout", 10)
         self._filter_resolution = None
-        self.local_error_defer_seconds = max(
-            0.0,
-            float(_config_value(cfg, "scan_local_error_defer_seconds", 5.0) or 5.0),
-        )
+        # Local/scheduler failures (queue wait, cancellation, local timeout) are
+        # not health failures; defer re-claiming the item briefly so a following
+        # run at the same instant does not spin on it, without recording a
+        # failure or attempt in the store.
+        self.local_error_defer_seconds = 5.0
 
         # In-memory registration state.
         self._units: dict[str, ScanUnit] = {}
@@ -297,7 +298,9 @@ class ScanScheduler:
         self._deferred_until: dict[str, float] = {}
         self._observed_host_ips: dict[str, str] = {}
         self._failed_host_urls: dict[str, set[str]] = {}
-        self._failed_ip_urls: dict[str, set[str]] = {}
+        # IP evidence tracks distinct failing hosts (config describes the IP
+        # threshold as a number of failed hosts under one IP).
+        self._failed_ip_hosts: dict[str, set[str]] = {}
         # Per-worker half-open slots: token -> [(scope, scope_key), ...]
         self._half_open_held: dict[str, list[tuple[str, str]]] = {}
         self._worker_seq = 0
@@ -1136,8 +1139,8 @@ class ScanScheduler:
                 continue
             if existing.state != CIRCUIT_CLOSED or existing.failures:
                 self.store.close_circuit(scope, scope_key, now=now)
-        # A success clears only this URL's host/IP failure evidence, keeping
-        # failure evidence recorded for other URLs on the same host/IP.
+        # A success clears only this URL's host evidence and its host from the
+        # IP evidence, keeping failures recorded for other URLs/hosts.
         if host:
             failed = self._failed_host_urls.get(host)
             if failed is not None:
@@ -1145,11 +1148,11 @@ class ScanScheduler:
                 if not failed:
                     self._failed_host_urls.pop(host, None)
         if ip:
-            failed = self._failed_ip_urls.get(ip)
-            if failed is not None:
-                failed.discard(url)
-                if not failed:
-                    self._failed_ip_urls.pop(ip, None)
+            failed_hosts = self._failed_ip_hosts.get(ip)
+            if failed_hosts is not None:
+                failed_hosts.discard(host or url)
+                if not failed_hosts:
+                    self._failed_ip_hosts.pop(ip, None)
         self._deferred_until.pop(item.unit_key, None)
 
     def _owns_half_open(
@@ -1274,7 +1277,10 @@ class ScanScheduler:
         else:
             url_open_until = now + url_delay
 
-        # HOST scope promotion.
+        # HOST scope promotion.  The built-in per-error-class policy sets the
+        # floor (content/HTTP errors need several distinct failing URLs,
+        # host-level errors promote from one); the config threshold can only
+        # raise that floor, never undercut the policy.
         host_open_until: float | None = None
         host_health = (
             self.store.get_scope_health(Scope.HOST.value, host) if host else None
@@ -1285,32 +1291,30 @@ class ScanScheduler:
             host_urls_after.add(url)
         host_promoted = False
         if host:
-            host_scope = self._resolve_scope(policy.scope) is Scope.HOST and promote_single
-            escalate_scope = (
-                self._resolve_scope(policy.escalate_scope)
-                if policy.escalate_scope is not None
-                else None
-            )
-            promoted_scope = None
-            if host_scope:
-                promoted_scope = Scope.HOST
-            elif escalate_scope is Scope.HOST and len(host_urls_after) >= max(
-                1, int(self.host_promote_after)
+            distinct_host_urls = len(host_urls_after)
+            promoted_scope = self._should_promote(ec, distinct_host_urls, Scope.HOST)
+            if promoted_scope is Scope.HOST and (
+                promote_single
+                or distinct_host_urls >= max(1, int(self.host_promote_after))
             ):
-                promoted_scope = Scope.HOST
-            if promoted_scope is Scope.HOST:
                 host_promoted = True
                 host_delay = self._delay(
                     ec, host_failures, Scope.HOST, host, outcome.retry_after, now
                 )
                 host_open_until = now + host_delay
 
-        # IP scope promotion (transport evidence only).
+        # IP scope promotion (transport evidence only, keyed by distinct
+        # failing hosts rather than URLs: several dead paths on one hostname
+        # under one IP are a host problem, not an edge-IP problem).
         ip_open_until: float | None = None
-        ip_urls_after = set(self._failed_ip_urls.get(ip, set())) if ip else set()
+        ip_hosts_after = set(self._failed_ip_hosts.get(ip, set())) if ip else set()
         if ip and self._is_transport_error(ec):
-            ip_urls_after.add(url)
-            if len(ip_urls_after) >= self.ip_promote_after:
+            ip_hosts_after.add(host or url)
+            ip_distinct_hosts = len(ip_hosts_after)
+            if (
+                ip_distinct_hosts >= self.ip_promote_after
+                and self._should_promote(ec, ip_distinct_hosts, Scope.IP) is Scope.IP
+            ):
                 ip_health = self.store.get_scope_health(Scope.IP.value, ip)
                 ip_failures = (ip_health.failures if ip_health is not None else 0) + 1
                 ip_delay = self._delay(ec, ip_failures, Scope.IP, ip, outcome.retry_after, now)
@@ -1381,7 +1385,7 @@ class ScanScheduler:
             )
 
         if ip and self._is_transport_error(ec):
-            self._failed_ip_urls[ip] = ip_urls_after
+            self._failed_ip_hosts[ip] = ip_hosts_after
             if ip_open_until is not None:
                 self.store.open_circuit(
                     Scope.IP.value,
@@ -1486,6 +1490,26 @@ class ScanScheduler:
         except Exception:
             delay = 60.0
         return max(0.0, float(delay or 0.0))
+
+    def _should_promote(self, ec: ErrorClass, distinct: int, evidence_scope: Scope) -> Scope | None:
+        """Ask the policy module whether ``ec`` promotes at ``distinct`` evidence.
+
+        Falls back to the policy object's own ``should_promote`` when a custom
+        policy object is injected, and returns ``None`` for policy objects that
+        expose neither (so a minimal custom policy cannot open breakers).
+        """
+        checker = getattr(self.policy, "should_promote", None)
+        if checker is None:
+            checker = _policy.should_promote
+        try:
+            return checker(ec, distinct_urls=max(1, int(distinct)), scope=evidence_scope)
+        except TypeError:
+            try:
+                return checker(ec, distinct_urls=max(1, int(distinct)))
+            except Exception:
+                return None
+        except Exception:
+            return None
 
     @staticmethod
     def _resolve_scope(scope) -> Scope | None:

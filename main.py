@@ -1389,7 +1389,17 @@ class UpdateSource:
                     except Exception:
                         logger.exception("Saving frozen state failed during cleanup")
             finally:
-                # 3. Always close the scan store and shared resources last.
+                # 3. Always prune stale terminal rows, close the shared
+                # resources and the scan store last.
+                try:
+                    store = self.scan_store
+                    if store is not None:
+                        # Keep the persistent DB bounded: drop done/failed items
+                        # and closed circuit rows older than the retention
+                        # window (default 30 days; never open circuits/pending).
+                        store.prune(now=self.scan_clock())
+                except Exception:
+                    logger.debug("Pruning stale scan state failed", exc_info=True)
                 try:
                     await self._close_scan_resources()
                 except Exception:
