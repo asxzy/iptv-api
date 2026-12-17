@@ -29,6 +29,10 @@ from typing import Any, Awaitable, Callable
 __all__ = ["AsyncResolver"]
 
 
+class _LeaderCancelled(Exception):
+    """Internal sentinel: the in-flight leader was cancelled."""
+
+
 class AsyncResolver:
     """Caching, single-flight async host resolver.
 
@@ -72,42 +76,54 @@ class AsyncResolver:
 
         DNS errors never propagate: any exception from the resolver (or an
         empty answer) yields ``None``.  Concurrent calls for one host share a
-        single resolver invocation.
+        single resolver invocation.  Cache expiry is measured against ``now``
+        (an explicit time or the injected clock).
+
+        Cancellation semantics: if the in-flight leader is cancelled, nothing
+        is cached (no sentinel ``None``) and the leader re-raises
+        ``asyncio.CancelledError``.  Waiters that were sharing its flight loop
+        and perform their own resolution, so they are never handed a fake
+        authoritative ``None``; a waiter whose own task is cancelled raises
+        ``asyncio.CancelledError`` as usual.
         """
         key = self._normalize(host)
         if not key:
             return None
         at = self._now(now)
 
-        cached = self._cache.get(key)
-        if cached is not None and self.ttl_seconds > 0.0:
-            ip, expires_at = cached
-            if expires_at > at:
-                return ip
+        while True:
+            cached = self._cache.get(key)
+            if cached is not None and self.ttl_seconds > 0.0:
+                ip, expires_at = cached
+                if expires_at > at:
+                    return ip
 
-        pending = self._inflight.get(key)
-        if pending is not None:
+            pending = self._inflight.get(key)
+            if pending is not None:
+                try:
+                    return await asyncio.shield(pending)
+                except asyncio.CancelledError:
+                    raise
+                except _LeaderCancelled:
+                    # Leader was cancelled: retry as (possibly a new) leader.
+                    continue
+                except Exception:
+                    return None
+
+            loop = asyncio.get_running_loop()
+            future: asyncio.Future = loop.create_future()
+            self._inflight[key] = future
             try:
-                return await asyncio.shield(pending)
+                ip = await self._lookup(key)
             except asyncio.CancelledError:
+                self._settle(key, future, None, exception=_LeaderCancelled())
                 raise
             except Exception:
-                return None
-
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future = loop.create_future()
-        self._inflight[key] = future
-        try:
-            ip = await self._lookup(key)
-        except asyncio.CancelledError:
-            self._settle(key, future, None)
-            raise
-        except Exception:
-            ip = None
-        if ip is not None and self.ttl_seconds > 0.0:
-            self._cache[key] = (ip, self._now(None) + self.ttl_seconds)
-        self._settle(key, future, ip)
-        return ip
+                ip = None
+            if ip is not None and self.ttl_seconds > 0.0:
+                self._cache[key] = (ip, at + self.ttl_seconds)
+            self._settle(key, future, ip)
+            return ip
 
     def peek(self, host: str, *, now: float | None = None) -> str | None:
         """Return a cached, non-expired IP for ``host`` without resolving."""
@@ -145,11 +161,28 @@ class AsyncResolver:
     def _now(self, now: float | None) -> float:
         return float(self._clock() if now is None else now)
 
-    def _settle(self, key: str, future: asyncio.Future, value: str | None) -> None:
-        """Publish a result to all waiters and clear the in-flight slot."""
+    def _settle(
+        self,
+        key: str,
+        future: asyncio.Future,
+        value: str | None,
+        *,
+        exception: BaseException | None = None,
+    ) -> None:
+        """Publish a result (or sentinel exception) to waiters and clear the slot."""
         if self._inflight.get(key) is future:
             self._inflight.pop(key, None)
-        if not future.done():
+        if future.done():
+            return
+        if exception is not None:
+            future.set_exception(exception)
+            # Mark retrieved so an unawaited cancelled-leader future does not
+            # emit "exception was never retrieved" warnings.
+            try:
+                future.exception()
+            except BaseException:  # pragma: no cover - defensive
+                pass
+        else:
             future.set_result(value)
 
     def _get_semaphore(self) -> asyncio.Semaphore:
