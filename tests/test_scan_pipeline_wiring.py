@@ -379,3 +379,44 @@ async def test_pipeline_prunes_stale_terminal_rows_before_closing_store(tmp_path
         assert reopened.get_item("http://ancient.example/old.ts") is None
     finally:
         reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_pipeline_passes_use_snapshots_and_clock_to_source_stream(tmp_path, monkeypatch):
+    """The pipeline must reuse fresh source snapshots within their TTL."""
+    from updates.subscribe.source_fetcher import FetchedEntry, SourceFetchOutcome
+
+    _patch_config(monkeypatch, "open_method", {"subscribe": True, "epg": False, "local": True})
+    _patch_config(monkeypatch, "open_subscribe", True)
+    (tmp_path / "subscribe.txt").write_text(
+        "http://source.example/list.txt\n", encoding="utf-8"
+    )
+    captured = {}
+
+    async def source_stream(entries, health_manager, **kwargs):
+        captured.update(kwargs)
+        yield SourceFetchOutcome(
+            source="http://source.example/list.txt",
+            ok=True,
+            entries=(
+                FetchedEntry(
+                    category="News",
+                    name="CCTV-1",
+                    url="http://cdn.example/a.ts",
+                    source="http://source.example/list.txt",
+                ),
+            ),
+            fetched_at=10_000.0,
+        )
+
+    async def prober(url, headers=None, **kwargs):
+        return _ok(url)
+
+    us, _ = _make_us(prober)
+    us.source_fetcher = source_stream
+    await us.main()
+
+    assert captured.get("use_snapshots") is True
+    assert captured.get("now") is not None
+    assert callable(captured.get("now"))
+    assert captured["now"]() == 10_000.0

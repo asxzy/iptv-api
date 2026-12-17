@@ -852,7 +852,12 @@ class UpdateSource:
             channel_items=self.channel_items,
             open_unmatch_category=bool(self._scan_cfg("open_unmatch_category", False)),
             mark_disabled=self._source_mark_disabled,
+            # Reuse fresh successful fetch snapshots within their TTL so a
+            # repeat run does not re-hit every healthy source (source failures
+            # are still handled by SourceHealthManager quarantine).
+            use_snapshots=True,
             on_skip=self._source_skipped,
+            now=self.scan_clock,
         )
         if inspect.isawaitable(stream):
             stream = await stream
