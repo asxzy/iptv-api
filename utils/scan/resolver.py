@@ -81,10 +81,10 @@ class AsyncResolver:
 
         Cancellation semantics: if the in-flight leader is cancelled, nothing
         is cached (no sentinel ``None``) and the leader re-raises
-        ``asyncio.CancelledError``.  Waiters that were sharing its flight loop
-        and perform their own resolution, so they are never handed a fake
-        authoritative ``None``; a waiter whose own task is cancelled raises
-        ``asyncio.CancelledError`` as usual.
+        ``asyncio.CancelledError``.  Waiters that were sharing its flight
+        re-loop and perform (or join) their own resolution, so they are never
+        handed a fake authoritative ``None``; a waiter whose own task is
+        cancelled raises ``asyncio.CancelledError`` as usual.
         """
         key = self._normalize(host)
         if not key:
