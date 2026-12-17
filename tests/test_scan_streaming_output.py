@@ -172,7 +172,6 @@ def _make_us(agg, blacklist=None):
     us._scan_metadata = {}
     us._scan_channels = set()
     us._scan_registered = 0
-    us._refs_version = 0
     return us
 
 

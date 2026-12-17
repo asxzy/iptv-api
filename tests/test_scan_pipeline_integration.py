@@ -414,6 +414,10 @@ async def test_source_discovery_overlaps_scanning(tmp_path, monkeypatch):
     # First probe began before second source finished (overlap).
     assert started.index("http://cdn1.example/a.ts") < started.index("http://cdn2.example/b.ts")
     assert second_finished.is_set()
+    # A late source must not cause already-probed units to be probed again
+    # (scan_ttl_seconds=0 makes a completed item due on a *later* run, so the
+    # pipeline keeps a single streaming run instead of restarting it).
+    assert started.count("http://cdn1.example/a.ts") == 1, "late source must not re-probe finished units"
     urls = {e["item"].get("url") for e in agg.items}
     assert {"http://cdn1.example/a.ts", "http://cdn2.example/b.ts"} <= urls
 

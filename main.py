@@ -141,7 +141,6 @@ class UpdateSource:
         self._scan_completed = 0
         self._scan_probed = 0
         self._scan_total = 0
-        self._refs_version = 0
         self._pipeline_cleanup_done = False
         self._last_final_result = None
         self._subscribe_whitelist_entries: list = []
@@ -747,9 +746,6 @@ class UpdateSource:
                     )
         return refs
 
-    def _bump_refs_version(self) -> None:
-        self._refs_version = getattr(self, "_refs_version", 0) + 1
-
     def _register_outcome_entries(self, scheduler, outcome) -> int:
         """Turn one source outcome's entries into scheduler refs.
 
@@ -827,7 +823,6 @@ class UpdateSource:
             return 0
         scheduler.add_refs(refs)
         self._scan_registered += len(refs)
-        self._bump_refs_version()
         return len(refs)
 
     def _source_mark_disabled(self, source_url, reason):
@@ -1105,7 +1100,6 @@ class UpdateSource:
         self._scan_registered = 0
         self._scan_completed = 0
         self._scan_probed = 0
-        self._refs_version = getattr(self, "_refs_version", 0) + 1
 
         local_refs = self._collect_local_refs()
         if local_refs:
@@ -1125,26 +1119,34 @@ class UpdateSource:
             len(subscribe_entries or []),
         )
 
-        new_refs = asyncio.Event()
-
         async def producer():
             if not subscribe_entries or health_manager is None:
                 return
             try:
                 async for outcome in self._iter_source_outcomes(subscribe_entries, health_manager):
                     try:
-                        added = self._register_outcome_entries(scheduler, outcome)
+                        self._register_outcome_entries(scheduler, outcome)
                     except Exception:
                         logger.debug("Registering source entries failed", exc_info=True)
-                        added = 0
-                    if added:
-                        new_refs.set()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("Subscribe source streaming failed")
+            finally:
+                # No further refs will arrive: let a streaming run drain the
+                # registered work and return instead of waiting for input.
+                try:
+                    scheduler.close_input()
+                except Exception:
+                    logger.debug("Closing scheduler input failed", exc_info=True)
 
         producer_task = asyncio.create_task(producer()) if subscribe_entries else None
+        if producer_task is None:
+            # Nothing will be added later: the run is a single drain.
+            try:
+                scheduler.close_input()
+            except Exception:
+                logger.debug("Closing scheduler input failed", exc_info=True)
 
         async def stop_watcher():
             await stop_event.wait()
@@ -1154,61 +1156,31 @@ class UpdateSource:
                 logger.debug("Scheduler stop failed", exc_info=True)
 
         watcher_task = asyncio.create_task(stop_watcher())
-        stop_wait_task = asyncio.create_task(stop_event.wait())
 
         try:
-            while True:
-                if stop_event.is_set():
-                    break
-                seen_version = self._refs_version
-                report = await scheduler.run(until_idle=True)
-                self._scan_probed += int(getattr(report, "probed", 0) or 0)
-                self._scan_total = max(
-                    self._scan_total, int(getattr(report, "total_items", 0) or 0)
-                )
-                self._update_scan_status()
-                logger.debug(
-                    "Scan round: probed=%d succeeded=%d failed=%d deferred=%d cancelled=%d",
-                    getattr(report, "probed", 0),
-                    getattr(report, "succeeded", 0),
-                    getattr(report, "failed", 0),
-                    getattr(report, "deferred_cooldown", 0),
-                    getattr(report, "cancelled", 0),
-                )
-                if stop_event.is_set():
-                    break
-                if self._refs_version != seen_version:
-                    # New refs arrived while the scheduler was running.
-                    continue
-                if producer_task is None:
-                    break
-                if producer_task.done():
-                    # Producer finished and its refs were all registered and
-                    # run at least once; scheduler is idle now.
-                    break
-                # Scheduler went idle before all sources arrived: wait for new
-                # refs, producer completion or stop_event.  Clear the event
-                # only after re-checking refs_version so a ref registered in
-                # the gap between run() returning and clear() is never lost.
-                new_refs.clear()
-                if self._refs_version != seen_version:
-                    continue
-                wake_task = asyncio.create_task(new_refs.wait())
-                try:
-                    await asyncio.wait(
-                        {wake_task, producer_task, stop_wait_task},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                finally:
-                    if not wake_task.done():
-                        wake_task.cancel()
-                        await asyncio.gather(wake_task, return_exceptions=True)
-                if stop_event.is_set():
-                    break
+            # One streaming run: it stays alive while input is open (refs from
+            # late sources are registered by the producer and wake it) and
+            # returns once the producer closes the input and work is drained.
+            # A single run also guarantees each unit is probed at most once
+            # per run, which matters because scan_ttl_seconds=0 makes a
+            # completed item immediately due again on a *later* run.
+            report = await scheduler.run(until_idle=True, wait_for_input=True)
+            self._scan_probed += int(getattr(report, "probed", 0) or 0)
+            self._scan_total = max(
+                self._scan_total, int(getattr(report, "total_items", 0) or 0)
+            )
+            self._update_scan_status()
+            logger.debug(
+                "Scan run: probed=%d succeeded=%d failed=%d deferred=%d cancelled=%d",
+                getattr(report, "probed", 0),
+                getattr(report, "succeeded", 0),
+                getattr(report, "failed", 0),
+                getattr(report, "deferred_cooldown", 0),
+                getattr(report, "cancelled", 0),
+            )
         finally:
-            for task in (watcher_task, stop_wait_task):
-                task.cancel()
-            await asyncio.gather(watcher_task, stop_wait_task, return_exceptions=True)
+            watcher_task.cancel()
+            await asyncio.gather(watcher_task, return_exceptions=True)
             if producer_task is not None and not producer_task.done():
                 producer_task.cancel()
                 await asyncio.gather(producer_task, return_exceptions=True)
