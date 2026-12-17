@@ -45,10 +45,11 @@ from utils.i18n import t
 from utils.scan.bootstrap import apply_bootstrap
 from utils.scan.priority import ChannelRef, unit_key
 from utils.scan.probe import probe_url_structured
+from utils.scan.resolver import AsyncResolver
 from utils.scan.scheduler import ScanScheduler
 from utils.scan.source_health import SourceHealthManager
 from utils.scan.store import ScanStateStore
-from utils.speed import clear_cache
+from utils.speed import clear_cache, create_speed_test_session
 from updates.subscribe.source_fetcher import stream_available_sources
 from utils.tools import (
     get_logger,
@@ -124,6 +125,13 @@ class UpdateSource:
         self.scan_health_manager = None
         self.source_fetcher = None
         self.scan_clock = time
+        # Shared per-run scanner resources: one aiohttp session, one resolver
+        # (so the IP circuit breaker has DNS evidence) and shared semaphores.
+        # Overridable in tests; owned/closed by this instance when created here.
+        self.scan_resolver = None
+        self.scan_session = None
+        self.scan_http_semaphore = None
+        self.scan_probe_semaphore = None
 
         self._scan_store_owned = False
         self._scan_metadata: dict[tuple, dict] = {}
@@ -548,6 +556,11 @@ class UpdateSource:
         finally:
             self.scan_store = None
             self._scan_store_owned = False
+            # The scheduler/health manager are bound to the store just closed
+            # (and to the session closed by _close_scan_resources), so the next
+            # update round must build fresh ones.
+            self.scan_scheduler = None
+            self.scan_health_manager = None
 
     def _create_health_manager(self, store):
         if self.scan_health_manager is not None:
@@ -599,16 +612,69 @@ class UpdateSource:
 
         return prober
 
+    def _ensure_scan_resources(self) -> None:
+        """Create the shared per-run scanner resources if not injected.
+
+        One aiohttp session avoids a TCP/TLS handshake per URL, one resolver
+        gives the scheduler IP evidence (so the IP circuit breaker can open),
+        and the two semaphores bound HTTP and FFmpeg probe concurrency exactly
+        like the legacy ``test_speed`` path.  Injected values are kept and are
+        never closed by this instance.
+        """
+        if self.scan_http_semaphore is None:
+            self.scan_http_semaphore = asyncio.Semaphore(
+                max(1, int(self._scan_cfg("speed_test_limit", 5)))
+            )
+        if self.scan_probe_semaphore is None:
+            self.scan_probe_semaphore = asyncio.Semaphore(
+                max(1, int(self._scan_cfg("ffmpeg_concurrency", 3)))
+            )
+        if self.scan_resolver is None:
+            try:
+                self.scan_resolver = AsyncResolver(clock=self.scan_clock)
+            except Exception:
+                logger.debug("Could not create the DNS resolver", exc_info=True)
+                self.scan_resolver = None
+        if self.scan_session is None:
+            try:
+                self.scan_session = create_speed_test_session(
+                    max(1, int(self._scan_cfg("speed_test_limit", 5)))
+                )
+                self._scan_session_owned = True
+            except Exception:
+                logger.debug("Could not create the shared HTTP session", exc_info=True)
+                self.scan_session = None
+
+    async def _close_scan_resources(self) -> None:
+        """Close only the shared session this instance created (idempotent)."""
+        session = self.scan_session
+        owned = getattr(self, "_scan_session_owned", False)
+        self.scan_session = None
+        self._scan_session_owned = False
+        if session is None or not owned:
+            return
+        try:
+            result = session.close()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            logger.debug("Closing the shared HTTP session failed", exc_info=True)
+
     def _create_scheduler(self, store, stop_event):
         if self.scan_scheduler is not None:
             return self.scan_scheduler
         prober = self._make_prober()
+        self._ensure_scan_resources()
         kwargs = dict(
             config=config,
             clock=self.scan_clock,
             result_callback=self._on_scan_result,
             stop_event=stop_event,
             urls_limit=self._effective_urls_limit(),
+            resolver=self.scan_resolver,
+            session=self.scan_session,
+            http_semaphore=self.scan_http_semaphore,
+            probe_semaphore=self.scan_probe_semaphore,
         )
         if self.scan_scheduler_factory is not None:
             scheduler = self.scan_scheduler_factory(store, prober, **kwargs)
@@ -1323,7 +1389,11 @@ class UpdateSource:
                     except Exception:
                         logger.exception("Saving frozen state failed during cleanup")
             finally:
-                # 3. Always close the scan store last.
+                # 3. Always close the scan store and shared resources last.
+                try:
+                    await self._close_scan_resources()
+                except Exception:
+                    logger.exception("Closing scanner resources failed during cleanup")
                 try:
                     self._close_scan_store()
                 except Exception:
