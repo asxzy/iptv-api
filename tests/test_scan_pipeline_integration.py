@@ -414,6 +414,10 @@ async def test_source_discovery_overlaps_scanning(tmp_path, monkeypatch):
     # First probe began before second source finished (overlap).
     assert started.index("http://cdn1.example/a.ts") < started.index("http://cdn2.example/b.ts")
     assert second_finished.is_set()
+    # A late source must not cause already-probed units to be probed again
+    # (scan_ttl_seconds=0 makes a completed item due on a *later* run, so the
+    # pipeline keeps a single streaming run instead of restarting it).
+    assert started.count("http://cdn1.example/a.ts") == 1, "late source must not re-probe finished units"
     urls = {e["item"].get("url") for e in agg.items}
     assert {"http://cdn1.example/a.ts", "http://cdn2.example/b.ts"} <= urls
 
@@ -1204,3 +1208,22 @@ def test_fetch_epg_and_subscribe_pass_allow_disable_file_false(monkeypatch, tmp_
     asyncio.run(us._fetch_subscribe(["CCTV-1"]))
     assert captured["epg"] is False
     assert captured["subscribe"] is False
+
+
+# ---------------------------------------------------------------------------
+# 13. Rebase with scan-fix-core: backoff defaults use built-in policy (0)
+# ---------------------------------------------------------------------------
+
+
+def test_health_manager_defaults_match_config_policy(tmp_path, monkeypatch):
+    """scan_backoff_base fallback is 0.0 (built-in per-error-class policy)."""
+    us = main_mod.UpdateSource()
+    us.scan_clock = lambda: 10_000.0
+    monkeypatch.setattr(main_mod, "config", object())
+    store = ScanStateStore(str(tmp_path / "scan_state.db"), clock=us.scan_clock)
+    try:
+        manager = us._create_health_manager(store)
+        assert manager.base_quarantine == 0.0
+        assert manager.max_quarantine == 1800.0
+    finally:
+        store.close()

@@ -292,8 +292,13 @@ async def test_pipeline_waits_but_wakes_promptly_on_stop_event(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_refs_registered_during_idle_gap_are_not_lost(tmp_path, monkeypatch):
-    """H2: refs registered between run() returning and wait must be picked up."""
+async def test_refs_registered_while_streaming_run_waits_are_probed(tmp_path, monkeypatch):
+    """H2: a ref registered while the run is idle (waiting for input) is probed.
+
+    The scheduler keeps one streaming run alive while the producer is still
+    fetching, so refs that arrive after the first drain are picked up by that
+    same run instead of being lost or requiring a second run.
+    """
     (tmp_path / "subscribe.txt").write_text("http://src.example/list.txt\n", encoding="utf-8")
     _patch_config(monkeypatch, "open_method", {"subscribe": True, "epg": False, "local": True})
     _patch_config(monkeypatch, "open_subscribe", True)
@@ -306,56 +311,37 @@ async def test_refs_registered_during_idle_gap_are_not_lost(tmp_path, monkeypatc
     agg = FakeAggregator()
     _install_agg(us, agg)
     probed = []
-    ran = asyncio.Event()
+    local_done = asyncio.Event()
 
     async def prober(url, headers=None, **kwargs):
         probed.append(url)
+        if url == "http://local.example/a.ts":
+            local_done.set()
         return ProbeOutcome(url=url, ok=True, result={"speed": 5.0, "delay": 10, "resolution": "1920x1080"})
 
     us.scan_prober = prober
 
     async def slow_stream(entries, health_manager, **kwargs):
-        # Wait until main is inside or just after the first scheduler.run,
-        # then yield an entry at the idle gap.
-        await asyncio.wait_for(ran.wait(), timeout=2.0)
-        yield __import__("updates.subscribe.source_fetcher", fromlist=["SourceFetchOutcome"]).SourceFetchOutcome(
+        from updates.subscribe.source_fetcher import FetchedEntry, SourceFetchOutcome
+
+        # Wait until the local candidate has been probed: the scheduler is now
+        # idle and waiting for input inside the same run.
+        await asyncio.wait_for(local_done.wait(), timeout=2.0)
+        yield SourceFetchOutcome(
             source="http://src.example/list.txt",
             ok=True,
             entries=(
-                __import__("updates.subscribe.source_fetcher", fromlist=["FetchedEntry"]).FetchedEntry(
-                    category="News", name="CCTV-1", url="http://late.example/a.ts",
-                    source="http://src.example/list.txt"),
+                FetchedEntry(category="News", name="CCTV-1",
+                             url="http://late.example/a.ts",
+                             source="http://src.example/list.txt"),
             ),
             fetched_at=10_000.0,
         )
 
     us.source_fetcher = slow_stream
-
-    # Wrap the scheduler's run to inject the registration *right after* run()
-    # finishes (inside the gap before main waits), and hold the first wait.
-    from utils.scan.scheduler import ScanScheduler
-    orig_run = ScanScheduler.run
-
-    async def wrapped_run(self_sched, *a, **kw):
-        report = await orig_run(self_sched, *a, **kw)
-        if not self_sched._test_injected:
-            self_sched._test_injected = True
-            # Register a ref directly at the idle gap, simulating the producer
-            # having registered while main is between run() and wait().
-            from utils.scan.priority import ChannelRef
-            self_sched.add_refs([ChannelRef(category="News", name="CCTV-1", url="http://gap.example/a.ts")])
-            # Bump version as _register_outcome_entries would.
-            us._refs_version += 1
-            ran.set()
-        return report
-
-    ScanScheduler._test_injected = False
-    # Add attribute class-level for test.
-    monkeypatch.setattr(ScanScheduler, "run", wrapped_run, raising=False)
-    monkeypatch.setattr(ScanScheduler, "_test_injected", False, raising=False)
     await asyncio.wait_for(us.main(), timeout=3.0)
-    assert "http://gap.example/a.ts" in probed, "ref registered in idle gap must be probed"
-    assert "http://late.example/a.ts" in probed
+    assert "http://late.example/a.ts" in probed, "ref registered while the run waited must be probed"
+    assert probed.count("http://local.example/a.ts") == 1
     assert us.scan_store is None
 
 
